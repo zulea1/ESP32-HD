@@ -179,6 +179,85 @@ body {
 }
 .brand-esp { color: var(--text-primary); }
 .brand-hd { color: var(--hd-orange); }
+/* CAN / VPW segmented toggle - prominent, in the global bar next to Search/Display All. */
+.bus-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.bus-toggle-seg {
+  display: inline-flex;
+  border: 1px solid var(--border-main);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.03);
+}
+.bus-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  padding: 7px 18px;
+  cursor: pointer;
+}
+.bus-seg-btn.active {
+  background: var(--hd-orange);
+  color: #1a1a1a;
+}
+.bus-seg-btn:not(.active):hover { color: var(--text-primary); }
+.bus-toggle-group { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bus-seg-label {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px 0 10px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+  border-right: 1px solid var(--border-main);
+}
+/* Adapter mode drop-down: same height as the CAN | VPW buttons, narrow enough for a phone screen */
+.bus-seg-select {
+  appearance: none; -webkit-appearance: none;
+  border: none; outline: none; border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit; font-size: 12.5px; font-weight: 800; letter-spacing: 0.03em;
+  padding: 7px 22px 7px 10px;
+  cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: calc(100% - 12px) 55%, calc(100% - 7px) 55%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+.bus-seg-select.active { background-color: var(--hd-orange); color: #1a1a1a; }
+.bus-seg-select option { background: #1a1a1a; color: #eee; }
+.bus-toggle-group { flex-wrap: nowrap; }
+.bus-seg-btn, .bus-seg-label { white-space: nowrap; }
+.bus-seg-select { min-width: 92px; }
+.bus-toggle-row .bus-health-line { min-width: 0; }
+/* ELM327 mode view */
+.elm-panel { border: 1px solid var(--border-main); border-radius: var(--radius-md); padding: 14px; background: rgba(255, 255, 255, 0.03); }
+.elm-state { font-size: 15px; font-weight: 800; color: var(--text-primary); }
+.elm-state.on { color: #4cc94c; }
+.elm-addr { font-size: 13.5px; margin-top: 4px; color: var(--text-primary); }
+.elm-addr b { color: var(--hd-orange); }
+.elm-subhead { margin: 14px 0 4px; }
+.elm-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.elm-table td { padding: 2px 10px 2px 0; vertical-align: top; color: var(--text-primary); overflow-wrap: anywhere; }
+.elm-table td:first-child { color: var(--text-muted); width: 45%; }
+.bus-health-line {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .bottom-copyright-text {
   font-size: 8.5px;
   font-weight: 700;
@@ -1300,6 +1379,27 @@ input.input-dark:-webkit-autofill:active {
 }
 
 /* ----------------------------------------------------------------------------
+ * J1850-VPW module-list button (modal-vpw) - simple full-width row, distinct
+ * from the CAN side's .module-card grid tiles since VPW is a flat module list.
+ * ---------------------------------------------------------------------------- */
+.module-card-btn {
+  display: block;
+  padding: 10px 14px;
+  background: var(--bg-inner);
+  border: 1px solid var(--border-main);
+  border-left: 3px solid var(--hd-orange);
+  border-radius: var(--radius-md);
+  color: #f4f4f5;
+  font-size: 13px;
+  cursor: pointer;
+}
+.module-card-btn:hover,
+.module-card-btn:focus-visible {
+  border-color: var(--hd-orange);
+  background: rgba(255, 102, 0, 0.08);
+}
+
+/* ----------------------------------------------------------------------------
  * ECM Set Module Outputs: OUTPUT ACTUATOR TESTS (UDS Service 0x2F over 0x7E0)
  * ---------------------------------------------------------------------------- */
 .actuator-list-wrap {
@@ -1483,7 +1583,7 @@ input.input-dark:-webkit-autofill:active {
 .spc-reading { color: #93c5fd; font-weight: 700; }
 .spc-reading::after { content: ''; display: inline-block; width: 9px; height: 9px; margin-left: 7px; vertical-align: -1px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: hdSpin 0.7s linear infinite; }
 .actuator-row-card .actuator-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
-#ecmspc-list .actuator-row-card { flex-wrap: wrap; } #ecmspc-list .actuator-info { flex: 1 1 280px; }
+#ecmspc-list .actuator-row-card, #vpw-spe-body .actuator-row-card { flex-wrap: wrap; } #ecmspc-list .actuator-info, #vpw-spe-body .actuator-info { flex: 1 1 280px; }
 
 /* Vehicle block (VIN decode) */
 .veh-card{margin:14px 0 4px;padding:10px 14px;border:1px solid var(--border-main);border-radius:var(--radius-md);background:rgba(255,255,255,0.03)}
@@ -1511,9 +1611,9 @@ input.input-dark:-webkit-autofill:active {
 .spc-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin-top:6px}
 .spc-fields label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--text-muted);font-weight:700}
 .spc-fields input{width:100%;min-height:42px;font-size:16px}
-#ecmspc-list .actuator-row-card{flex-direction:column;align-items:stretch}
-#ecmspc-list .actuator-info{flex:1 1 auto}
-#ecmspc-list .actuator-controls{display:block;width:100%}
+#ecmspc-list .actuator-row-card,#vpw-spe-body .actuator-row-card{flex-direction:column;align-items:stretch}
+#ecmspc-list .actuator-info,#vpw-spe-body .actuator-info{flex:1 1 auto}
+#ecmspc-list .actuator-controls,#vpw-spe-body .actuator-controls{display:block;width:100%}
 @media (max-width:640px){
   .tool-wrap{width:100%}
   .tool-wrap select{max-width:none;flex:1 1 100%;min-height:42px;font-size:16px}

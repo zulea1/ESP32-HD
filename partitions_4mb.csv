@@ -10,9 +10,12 @@
 # Firmware updates are done FROM safe boot: the factory fw's /update writes the new app to ota_0 and sets it
 #   bootable (the only OTA slot, so the main app cannot self-update - by design).
 #
-# Sizes: factory 0x130000 = 1216 KB (minimal WiFi+WebServer+OTA recovery fw); ota_0 0x2C0000 = 2816 KB (main app).
+# Sizes: factory 0xD0000 = 832 KB (shrunk safeboot_hd further, WPA3/IPv6/PPP/TLS/coredump trimmed
+#   out - real build measures 848,304 bytes, this leaves only ~3.6 KB headroom - deliberate, see
+#   user instruction: no more safeboot growth without a matching partition resize); ota_0 0x320000
+#   = 3200 KB (main app).
 # Name,   Type, SubType, Offset,   Size,     Flags
 nvs,      data, nvs,     0x9000,   0x5000,
 otadata,  data, ota,     0xe000,   0x2000,
-factory,  app,  factory, 0x10000,  0x130000,
-ota_0,    app,  ota_0,   0x140000, 0x2C0000,
+factory,  app,  factory, 0x10000,  0xD0000,
+ota_0,    app,  ota_0,   0xE0000,  0x320000,

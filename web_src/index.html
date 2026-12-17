@@ -47,10 +47,66 @@
     </header>
 
     <!-- ==================================================================== -->
+    <!-- VIEW 0: ELM327 MODE (shown instead of every diagnostic view while the device is switched to
+         ELM327 mode; the header above - status, firmware update, settings - stays available) -->
+    <!-- ==================================================================== -->
+    <main id="view-elm" class="view-screen hidden">
+      <section class="bus-toggle-row">
+        <div class="bus-toggle-group">
+          <!-- compact on purpose (phone screens): one drop-down + one toggle button, same height as CAN | VPW -->
+          <div class="bus-toggle-seg" role="group" aria-label="Adapter mode">
+            <span class="bus-seg-label">Adapter</span>
+            <select id="adapter-select-v" class="bus-seg-select active" onchange="adapterSelectChanged(this)" aria-label="Adapter mode"><option value="">OFF</option><option value="elm">ELM327</option><option value="gvret">GVRET</option><option value="slcan">SLCAN</option></select>
+          </div>
+          <div class="bus-toggle-seg" role="group" aria-label="UDS CAN ID filter"
+               title="CAN ID filter for all three adapter protocols: ON (orange) lets only the UDS diagnostic IDs 7DF..7FF through, in both directions. OFF passes everything the CAN hardware filter lets in.">
+            <span class="bus-seg-label">Filter</span>
+            <button type="button" id="btn-adpf" class="bus-seg-btn" onclick="toggleAdapterFilter()">7DF-7FF</button>
+          </div>
+        </div>
+
+      </section>
+      <section class="elm-panel">
+        <div id="elm-state" class="elm-state">...</div>
+        <div class="elm-addr">Address for the app: <b id="elm-addr">-</b></div>
+        <h4 class="settings-subhead elm-subhead" id="elm-session-head">Session</h4>
+        <table class="elm-table" id="elm-t1"></table>
+        <h4 class="settings-subhead elm-subhead">Buses</h4>
+        <table class="elm-table" id="elm-t2"></table>
+        <h4 class="settings-subhead elm-subhead">Device</h4>
+        <table class="elm-table" id="elm-t3"></table>
+        <p class="spc-hint" id="elm-hint">The device now works as an adapter (one app at a time). The diagnostic functions are off. Set Adapter to OFF to disconnect the app and return to the diagnostic UI.</p>
+      </section>
+    </main>
+
+    <!-- ==================================================================== -->
     <!-- VIEW 1: MODULES LIST (MAIN SCREEN) -->
     <!-- Default start on Search with NO module buttons displayed -->
     <!-- ==================================================================== -->
     <main id="view-modules" class="view-screen">
+      <!-- CAN / VPW Bus Toggle (prominent segmented control, global bar) - switches the module
+           list, dashboard and operation screens below between the CAN/UDS (ISO 14229) bus and the
+           J1850-VPW bus; both buses share the exact same screens, just backed by a different
+           protocol handler server-side (TesterSettings::active_bus). -->
+      <section class="bus-toggle-row">
+        <div class="bus-toggle-group">
+          <div class="bus-toggle-seg" role="group" aria-label="Active diagnostic bus">
+            <button type="button" id="btn-bus-can" class="bus-seg-btn active" onclick="setBusMode('can')">CAN</button>
+            <button type="button" id="btn-bus-vpw" class="bus-seg-btn" onclick="setBusMode('vpw')">VPW</button>
+          </div>
+          <!-- Adapter mode switch (no reboot; saved to the device). ELM327 / GVRET / SLCAN turns the device
+               into that adapter over TCP (ELM327 port 35000: CAN 500 kbps + J1850-VPW; GVRET port 23 and
+               SLCAN port 3333: CAN only), one app at a time, and replaces the diagnostic views with the
+               adapter view (view-elm), which has the same switch to come back. -->
+          <div class="bus-toggle-seg" role="group" aria-label="Adapter mode" id="elm-toggle-seg"
+               title="Adapter mode: turns the device into an ELM327 (TCP 35000), GVRET (TCP 23, SavvyCAN) or SLCAN (TCP 3333) adapter, one app at a time. The diagnostic UI is off while an adapter is selected.">
+            <span class="bus-seg-label">Adapter</span>
+            <select id="adapter-select" class="bus-seg-select" onchange="adapterSelectChanged(this)" aria-label="Adapter mode"><option value="">OFF</option><option value="elm">ELM327</option><option value="gvret">GVRET</option><option value="slcan">SLCAN</option></select>
+          </div>
+        </div>
+        <span id="bus-health-line" class="bus-health-line"></span>
+      </section>
+
       <!-- Search, Scan DTC & Display All Action Buttons (Single Top Row) -->
       <section class="scan-actions-row">
         <button type="button" id="btn-mode-search" class="btn-scan active" onclick="executeSearchModules()">
@@ -444,8 +500,11 @@
               </div>
             </div>
             <div class="field-item">
-              <label>Fallback Access Point (AP) Name</label>
-              <input type="text" id="cfg-ap-ssid" class="input-dark" value="ESP-32-HD" placeholder="Open AP Name">
+              <label>Fallback Access Point (AP) Name &amp; Password</label>
+              <div class="input-duo">
+                <input type="text" id="cfg-ap-ssid" class="input-dark flex-1" value="ESP32-HD-AP" placeholder="AP Name">
+                <input type="text" id="cfg-ap-pass" class="input-dark flex-1" value="1122334455" autocomplete="off" placeholder="AP Password (blank = open)">
+              </div>
             </div>
             <div class="field-item">
               <label>CAN Bitrate</label>
@@ -485,7 +544,64 @@
                 <input type="number" id="cfg-tja-err-pin" class="input-dark" min="0" max="39" value="33" placeholder="ERR GPIO">
               </div>
             </div>
+
+            <hr class="modal-divider">
+
+            <!-- J1850-VPW bus (older pre-CAN Harley-Davidson ECUs) - fully independent of the CAN/UDS
+                 settings above; a software (RMT-bit-banged) PHY, no chip-type selector needed. Brought
+                 up unconditionally alongside the CAN bus at boot - use the CAN/VPW toggle on the main
+                 screen to switch which one diagnostic operations target, no enable/reboot needed for that. -->
+            <label style="display:block;font-size:12.5px;font-weight:700;color:var(--text-primary);margin-bottom:8px;">J1850-VPW bus (older, pre-CAN Harley-Davidson ECUs)</label>
+            <div class="field-item">
+              <label>VPW TX / RX Pins</label>
+              <div class="input-duo">
+                <input type="number" id="cfg-vpw-tx-pin" class="input-dark flex-1" min="0" max="39" value="25" placeholder="TX GPIO">
+                <input type="number" id="cfg-vpw-rx-pin" class="input-dark flex-1" min="0" max="39" value="27" placeholder="RX GPIO">
+              </div>
+            </div>
+            <p class="spc-hint">Requires a J1850-VPW transceiver (hardware-inverting, single shared wire). Both the CAN and VPW buses run at all times; the CAN/VPW toggle on the main screen switches which one diagnostic operations target. Pin changes here are saved to the device and take effect after Save &amp; Reboot.</p>
           </form>
+
+          <hr class="modal-divider">
+
+          <!-- J1850-VPW hardware bench test - bare-metal PHY validation (scope probe + self-loopback),
+               independent of the module catalog/any ECU being present. Fires live AJAX calls, not part
+               of the Save &amp; Reboot form above. Hidden in ELM327 mode (needs the bus). -->
+          <div class="seckey-settings-section" id="vpwhw-section">
+            <h4 class="settings-subhead">Hardware VPW test</h4>
+            <p class="spc-hint">Transmit a fixed J1850 packet on a loop to check the TX path on a scope / the tester. CRC is appended automatically &mdash; enter the frame <strong>without CRC</strong>. Requires VPW mode with the PHY up.</p>
+            <div class="field-item">
+              <label>Packet (hex, no CRC)</label>
+              <input type="text" id="vpwhw-tx-packet" class="input-dark" value="0C F1 10 60" placeholder="0C F1 10 60">
+            </div>
+            <div class="field-item">
+              <label>Period</label>
+              <span class="spc-hint" style="display:block;margin:-4px 0 4px;">ms between sends (0 = continuous stream, max 5000)</span>
+              <input type="number" id="vpwhw-tx-period" class="input-dark" min="0" max="5000" value="0">
+            </div>
+            <button type="button" id="vpwhw-tx-btn" class="btn-action-primary" onclick="vpwHwTestToggle()" style="margin-top:6px;">
+              <span id="vpwhw-tx-btn-lbl">Start</span>
+            </button>
+            <p id="vpwhw-tx-status" class="spc-hint" style="margin-top:8px;"></p>
+
+            <hr class="modal-divider">
+
+            <h4 class="settings-subhead">Loopback self-test</h4>
+            <p class="spc-hint">J1850-VPW is a single bidirectional wire, so every frame driven is echoed back on RX in the same bit time. This sends N frames with the receiver armed <strong>during</strong> the transmit and compares each echo byte-for-byte (CRC checked too). On a healthy bus/transceiver it must loop back instantly &mdash; all frames OK.</p>
+            <div class="field-item">
+              <label>Packet (hex, no CRC)</label>
+              <input type="text" id="vpwhw-lb-packet" class="input-dark" value="0C F1 10 60" placeholder="0C F1 10 60">
+            </div>
+            <div class="field-item">
+              <label>Frames</label>
+              <span class="spc-hint" style="display:block;margin:-4px 0 4px;">number to send &amp; verify (1&ndash;1000)</span>
+              <input type="number" id="vpwhw-lb-frames" class="input-dark" min="1" max="1000" value="20">
+            </div>
+            <button type="button" id="vpwhw-lb-btn" class="btn-action-primary" onclick="vpwHwTestRunLoopback()" style="margin-top:6px;">
+              <span id="vpwhw-lb-btn-lbl">Run loopback</span>
+            </button>
+            <p id="vpwhw-lb-status" class="spc-hint" style="margin-top:8px;"></p>
+          </div>
 
           <hr class="modal-divider">
 
@@ -508,7 +624,7 @@
               <input type="checkbox" id="cfg-devtest-enabled" onchange="handleDevTestToggle()">
               <span>Show "Continue (debug)" on brake-pressure prompts</span>
             </label>
-            <p class="spc-hint">Adds a debug Continue button to the ABS bleed brake-pressure prompts (apply/release the brake, pump cycle), so you can step through without a bike or without the pressure actually reaching the threshold. Off by default. Saved to the device.</p>
+            <p class="spc-hint">Adds a debug Continue button to every ABS bleed pop-up that waits on the motorcycle (apply/release the brake, pump cycle, and on J1850-VPW the automatic pump/valve phases), so you can step through without a bike. On J1850-VPW it also lets the procedure continue when the ABS module does not answer; the final message then says nothing was verified. Never use it for a real bleed. Off by default. Saved to the device.</p>
           </div>
 
           <hr class="modal-divider">

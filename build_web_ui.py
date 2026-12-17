@@ -4,7 +4,7 @@
 # Project   : ESP32 HD - UDS Diagnostic Service Tester (ISO 14229 / ISO 15765-2)
 # Copyright : (c) 2026 Henzulea Daniel email: <zulea1@gmail.com>
 # License   : GNU General Public License v3.0 or later (GPL-3.0-or-later) - see LICENSE
-# Version   : see FIRMWARE_VERSION_STR / FIRMWARE_BUILD_NUM_STR in src/core/config.h
+# Version   : see FIRMWARE_VERSION_STR / FIRMWARE_BUILD_NUM_STR in src/common/config.h
 # ==============================================================================
 # Purpose:
 #   Automatically scans the "web_src/" directory prior to C++ compilation, reads
@@ -38,6 +38,25 @@ import os
 import re
 import time
 
+# IMPORTANT (fixes a real build failure seen on a user machine): [env:safeboot_hd]'s
+# custom_sdkconfig triggers PlatformIO to rebuild the Arduino-ESP32 core from ESP-IDF source.
+# Without this, PlatformIO's ESP-IDF Component Manager kicks in and silently fetches a pile of
+# UNRELATED "managed_components" that arduino-esp32's own full-core manifest lists as optional
+# extras (an esp-modbus library, an MP3 decoder, etc.) - none of which this project uses or
+# references anywhere. One of them (esp-modbus) ships Kconfig defaults that fail its own
+# static_assert against this project's custom_sdkconfig, hard-failing the whole build with
+# errors like: "static assertion failed: CONFIG_FMB_MASTER_MAX_API_BLOCKING_TIME_MS must be >=
+# CONFIG_FMB_MASTER_TIMEOUT_MS_RESPOND" - nothing to do with our own code.
+# Setting this here (in Python, in-process) - rather than requiring every machine that builds
+# this project to set an environment variable by hand before running `pio run` - disables the
+# component manager outright: no component-manager-only deps get fetched or built at all. This
+# project has no real ESP-IDF component-registry dependencies (just stock Arduino-ESP32), so
+# nothing is lost. Setting it this early (top of this pre-build script, which runs for every
+# env before any compiling starts) lands it in os.environ before SCons spawns the idf.py/CMake
+# subprocess that actually reads it, so the fix reaches every build - Windows, Linux or macOS -
+# with zero required setup.
+os.environ["IDF_COMPONENT_MANAGER"] = "0"
+
 # Hook into PlatformIO / SCons build environment when invoked via extra_scripts
 IS_SERIAL_UPLOAD = False
 try:
@@ -56,12 +75,12 @@ except Exception:
 WEB_SRC_DIR = os.path.join(PROJECT_DIR, "web_src")
 WEB_OUT_DIR = os.path.join(PROJECT_DIR, "src", "web_ui")
 STAMP_FILE = os.path.join(WEB_OUT_DIR, ".serial_flash_stamp")
-CONFIG_H = os.path.join(PROJECT_DIR, "src", "core", "config.h")
+CONFIG_H = os.path.join(PROJECT_DIR, "src", "common", "config.h")
 
 
 def read_firmware_identity() -> dict:
     """
-    Single source of truth: parses FIRMWARE_VERSION_STR / FIRMWARE_BUILD_NUM from src/core/config.h.
+    Single source of truth: parses FIRMWARE_VERSION_STR / FIRMWARE_BUILD_NUM from src/common/config.h.
     FIRMWARE_BUILD_NUM_STR is only a preprocessor stringification of FIRMWARE_BUILD_NUM (one
     number to update, not two), so this reads the integer and formats it the same way the C
     preprocessor would. The web assets contain @@FW_VERSION@@ / @@FW_BUILD@@ placeholders that
@@ -75,7 +94,7 @@ def read_firmware_identity() -> dict:
     bld_str = re.search(r'^\s*#define\s+FIRMWARE_BUILD_NUM_STR\s+"([^"]*)"', text, re.M)
     bld_num = re.search(r'^\s*#define\s+FIRMWARE_BUILD_NUM\s+(\d+)', text, re.M)
     if not ver or (not bld_str and not bld_num):
-        raise RuntimeError("[build_web_ui.py] FIRMWARE_VERSION_STR / FIRMWARE_BUILD_NUM(_STR) not found in src/core/config.h")
+        raise RuntimeError("[build_web_ui.py] FIRMWARE_VERSION_STR / FIRMWARE_BUILD_NUM(_STR) not found in src/common/config.h")
     build = bld_str.group(1) if bld_str else bld_num.group(1)
     return {"@@FW_VERSION@@": ver.group(1), "@@FW_BUILD@@": build}
 

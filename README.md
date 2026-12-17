@@ -1,117 +1,102 @@
 # ESP32-HD
 
-**An open-source UDS/CAN diagnostic service tester for Harley-Davidson motorcycles — full dealer-tool-grade diagnostics, on a $10 microcontroller.**
+**Open-source diagnostic tester for Harley-Davidson motorcycles, on an ESP32 with a browser UI.**
 
-ESP32-HD talks native **UDS (ISO 14229)** over **CAN-TP (ISO 15765-2)**, directly on the bike's 500 kbps HS-CAN bus, to every module HD puts on it: ECM, ABS, BCM, SCM, SPDO, RAD, and the handlebar control modules. No laptop, no dongle, no subscription — just an ESP32, a CAN transceiver, and a browser.
+ESP32-HD connects to the bike's diagnostic connector and serves its own web interface over Wi-Fi. Open it from any phone or laptop browser: no app, no dongle subscription, no internet needed at the bike.
 
-> ⚠️ **This talks to live vehicle control modules and can command real actuators (ABS pump/valves, relays, fuel pump).** Read the [Safety](#safety) section before connecting it to a running vehicle.
+It talks to both Harley-Davidson diagnostic buses:
 
----
+- **CAN** (500 kbps, UDS over ISO-TP) on newer bikes: ECM, ABS, BCM, SCM, SPDO, RAD, LHC, RHC, EHCU.
+- **J1850-VPW** on older, pre-CAN bikes: ECM, ABS, TSSM, SPEEDO, RADIO.
 
-## Why
+> ⚠️ ESP32-HD talks to live control modules and can drive real actuators (ABS pump and valves, relays, fuel pump) and rewrite ECM calibrations. Read [Safety](#safety) before connecting it to a bike.
 
-Factory and aftermarket HD scan tools are expensive, licensed, and closed. ESP32-HD is the opposite on every axis: it's a few dollars of hardware, the full firmware and web UI source are published under the GPL, and it runs as a self-hosted Wi-Fi access point — connect any phone or laptop to it and open a browser, no app install required.
+![Module list](docs/screenshots/01-module-list.png)
 
 ## Features
 
-| Area | What it does |
+| Function | What it does |
 |---|---|
-| **Module scan** | Auto-detects every responding module on the bus (0x7DF broadcast) and shows live DTC counts per module |
-| **DTCs** | Read and clear diagnostic trouble codes per module, plus a fully offline **1,685-code lookup database** — no internet needed at the bike |
-| **ECU identification** | VIN, calibration ID, part numbers, homologation ID, serial number — decoded per module, with VIN-based vehicle info (model, engine, year) |
-| **Live data** | Real-time module inputs — up to 41 live parameters on the ECM alone (sensors, switches, session/security state) |
-| **Actuator tests** | Command outputs directly — fans, relays, fuel pump, lamps — for bench and functional testing |
-| **Special functions** | Per-module service routines: idle relearn, TPS reset, speedo calibration, TPMS sensor ID/status, security-module pairing |
-| **BCM security** | Read/write the Anti-theft PIN and assign Key FOBs (1 or 2), with the real seed/key security-access handshake |
-| **Guided ABS bleed** | A real, step-by-step hydraulic brake-bleed procedure (front & rear circuits) — live pump/solenoid commands, live brake-pressure feedback, and automatic pump-cycle detection |
-| **OTA updates** | Flash new firmware from the browser after the first USB flash — no cables, no disassembly |
+| **Module scan** | Finds the modules on the bus and shows the number of stored trouble codes for each one. *Display All* lists every known address. |
+| **ECU identification** | Part number, calibration ID, software/hardware version, serial number, and the vehicle decoded from the VIN (model, engine, year). |
+| **Trouble codes** | Read and clear DTCs per module, or scan all modules at once. Built-in offline database of 1,685 code descriptions. |
+| **Live data** | Live module inputs: sensors, switches and states (41 parameters on the ECM). |
+| **Output tests** | Switch actuators on and off from the browser: fuel pump, fans, relays, lamps, exhaust flap, throttle sweep, idle speed. |
+| **Special functions** | Per-module service routines: idle speed, TPS reset, clearing adaptations, speedometer calibration, TPMS, VIN write, configuration options. |
+| **Security** | Read/write the anti-theft PIN and assign key fobs (1 or 2), with the module's seed/key security access. |
+| **Guided ABS bleed** | Step-by-step front and rear brake bleed, with live pump/valve commands and brake-pressure feedback. |
+| **ECM map backup / restore** | Save the ECM calibration to a file and write it back, on CAN and on J1850. Files are checked (header, checksum, ECM version) before anything is written. |
+| **Adapter mode** | Turns the device into a Wi-Fi CAN adapter for PC and phone tools: **ELM327** (TCP 35000, CAN and J1850), **GVRET** (TCP 23, SavvyCAN) or **SLCAN** (TCP 3333, python-can). |
+| **OTA updates** | Update the firmware from the browser. A separate recovery firmware keeps the device usable if an update fails. |
+
+On J1850 bikes the same screens are used: module scan, identification, trouble codes, live data, output tests and special functions. The **CAN / VPW** switch on the main screen selects the bus, with no reboot.
 
 ## Screenshots
 
-| | |
-|---|---|
-| ![Module scan](docs/screenshots/01-module-scan.png) Module auto-scan with live DTC counts | ![ECU identification](docs/screenshots/02-ecu-identification.png) ECU identification + decoded vehicle info |
-| ![Live inputs](docs/screenshots/03-live-inputs.png) Live module inputs (41 ECM parameters) | ![Output tests](docs/screenshots/04-output-tests.png) Actuator/output bench tests |
-| ![DTC read/clear](docs/screenshots/05-dtc-read-clear.png) Diagnostic trouble codes, read & clear | ![PIN & FOB](docs/screenshots/06-pin-and-fob.png) Anti-theft PIN write + Key FOB assignment |
-| ![ABS bleed](docs/screenshots/07-abs-bleed-procedure.png) Guided ABS bleed procedure with live pump-pulse tracking | |
-
-## Demo video
-
-https://github.com/user-attachments/assets/7099aa79-5f46-4a3b-8315-5d33cf9b22ee
+| | | |
+|---|---|---|
+| ![Module dashboard](docs/screenshots/02-module-dashboard.png) Module functions | ![ECU identification](docs/screenshots/03-ecu-identification.png) ECU identification | ![Trouble codes](docs/screenshots/04-dtc-read-clear.png) Trouble codes |
+| ![Live data](docs/screenshots/05-live-data.png) Live data | ![Output tests](docs/screenshots/06-output-tests.png) Output tests | ![Special functions](docs/screenshots/07-special-functions.png) ECM special functions |
+| ![PIN and key fobs](docs/screenshots/08-bcm-pin-and-fob.png) PIN and key fobs | ![ABS bleed](docs/screenshots/09-abs-bleed.png) Guided ABS bleed | ![J1850 modules](docs/screenshots/10-j1850-modules.png) J1850-VPW modules |
+| ![Adapter mode](docs/screenshots/11-adapter-mode.png) Adapter mode (ELM327) | ![Settings](docs/screenshots/12-settings.png) Settings | ![System status](docs/screenshots/13-system-status.png) System status |
 
 ## Hardware
 
-- **MCU**: ESP32 (dual-core Xtensa LX6 @ 240 MHz), 4 MB flash
-- **CAN PHY interface**: a regular CAN transceiver (e.g. TJA1050/MCP2551-class, 3.3 V/5 V) on the ESP32's built-in TWAI/CAN controller. **TJA1043** (or compatible) is supported as a **2nd PHY option**, adding standby/enable/fault-monitoring control on top of plain TX/RX.
-- **Bus**: 500 kbps High-Speed CAN (ISO 11898-2), tapped at the bike's diagnostic connector
+- Any **ESP32** dev board with 4 MB flash.
+- **CAN bikes:** a 3.3 V CAN transceiver such as **TCAN332** or **TJA1051T/3** (TJA1043 also supported), at the bike's 6-pin diagnostic connector.
+- **J1850 bikes:** a small interface with three BC548 transistors, at the 4-pin diagnostic connector.
+- Powered from the bike: 12 V → 5 V DC/DC module into the board's 5V/VIN.
 
-Note: the STB/EN/ERR_N pins below are **optional** — only needed if you use the TJA1043 (2nd PHY option). A plain transceiver only needs the TX/RX pins.
-
-| Signal | ESP32 pin |
+| Signal | ESP32 pin (default) |
 |---|---|
-| CAN TX → transceiver TXD | GPIO 22 |
-| CAN RX ← transceiver RXD | GPIO 21 |
-| Transceiver STB (standby, active HIGH = normal) — *optional, TJA1043 (2nd PHY option) only* | GPIO 19 |
-| Transceiver EN (active HIGH = normal) — *optional, TJA1043 (2nd PHY option) only* | GPIO 18 |
-| Transceiver ERR_N (active LOW fault) — *optional, TJA1043 (2nd PHY option) only* | GPIO 33 |
-| CAN activity LED | GPIO 2 |
-| System status LED | GPIO 15 |
-| Safe-boot / recovery button (pull LOW at power-up) | GPIO 4 |
+| CAN TX / RX | GPIO 22 / GPIO 21 |
+| J1850 TX / RX | GPIO 25 / GPIO 27 |
+| Bus activity LED | GPIO 2 |
+| Status LED | GPIO 15 |
+| Recovery button (to GND) | GPIO 4 |
 
-All of the GPIO pins above can be reassigned from the web UI's Settings page and are stored in NVS — the table shows the **defaults** the firmware falls back to after a full NVM/settings reset, not fixed pins.
+Schematics, connector pinouts and parts lists: **[docs/HARDWARE.md](docs/HARDWARE.md)**.
 
-Any ESP32 dev board + a regular CAN transceiver breakout (TJA1050, MCP2551, or similar) wired to TX/RX above will work. A TJA1043 (or similar) breakout is also supported as a 2nd PHY option, with its extra STB/EN/ERR_N pins (optional, not required by a plain transceiver) wired as shown for standby control and fault monitoring.
+## Getting started
 
-### The bike's 6-pin connector
-
-![HD 6-pin connector](docs/hd-6pin-connector.png)
-
-This is the bike's own native 6-pin connector (not an OBD-II port) — usually a black weatherproof plug tucked under the seat or side cover, near the battery. This is where you tap into the HS-CAN bus with the CAN transceiver above.
-
-**Verify before building a cable**: pin numbering, wire colors, and connector shell style can vary by model/year. Cross-check against your bike's own wiring diagram, or probe the connector with a multimeter/scope (CAN H and L sit around 2.5 V idle, moving in opposite directions when there's bus traffic) before wiring it up.
-
-## Building & flashing
+### Build and flash
 
 Built with [PlatformIO](https://platformio.org/).
 
 ```bash
-git clone <this-repo>
-cd esp32-hd
-pio run -e esp32_hd -t upload      # build + flash the full diagnostic app over USB
+git clone https://github.com/zulea1/ESP32-HD.git
+cd ESP32-HD
+pio run -e flash_full -t fullflash     # first flash of a new chip: erases it, writes the app and the recovery firmware
+pio run -e esp32_hd -t upload          # later updates over USB, keeps the settings
 ```
 
-The web UI (`web_src/`) is packaged into the firmware image automatically by a PlatformIO pre-build hook (`build_web_ui.py`) — no separate web build step.
+Add `--upload-port COM5` (Windows) or `--upload-port /dev/ttyUSB0` (Linux/macOS) if the port is not found. After the first flash, updates can also be done from the browser (upload icon in the header).
 
-A minimal safe-boot/recovery firmware (`env:safeboot_hd`) also ships in the factory partition, so a bad OTA update can never brick the device — see the comments in `platformio.ini` for how to flash it (one-time, over USB).
+### Use
 
-### Flashing a totally new/blank chip
+1. Power the board. It starts the Wi-Fi access point **`ESP32-HD-AP`** (password `1122334455`).
+2. Connect a phone or laptop to it and open **http://192.168.4.1**.
+3. Choose **CAN** or **VPW**, tap **Search**, pick a module.
 
-For a brand-new ESP32 (or to force a guaranteed-clean re-flash), use the `env:flash_full` target. It fully erases the chip, builds **both** firmwares (main app + safe-boot/recovery), and writes everything — bootloader, partition table, boot_app0, the safe-boot firmware (factory slot), and the main app (ota_0 slot) — in one command:
+For adapter mode, choose **ELM327**, **GVRET** or **SLCAN** in the **Adapter** drop-down and point the PC or phone tool at `192.168.4.1` on the port shown on screen. Set the drop-down back to **OFF** to return to the diagnostic screens.
 
-```bash
-pio run -e flash_full -t fullflash
-pio run -e flash_full -t fullflash --upload-port /dev/ttyUSB0   # Linux/macOS, if autodetect picks the wrong port
-pio run -e flash_full -t fullflash --upload-port COM5           # Windows, if autodetect picks the wrong port
-```
+### Settings
 
-**Warning**: this erases NVS too, so all saved settings (Wi-Fi SSID/password, CAN bitrate, GPIO pin assignments, etc.) are wiped back to firmware defaults. For routine app-only updates where you want to keep your settings, use the normal `pio run -e esp32_hd -t upload` above instead — it never touches NVS or the factory partition. See `flash_full.py` for exactly what it does, including the manual `esptool` command sequence if the custom target doesn't run on your PlatformIO Core version.
+The gear icon opens the settings: device name, Wi-Fi mode (own access point, or joining your Wi-Fi network), CAN bit rate, transceiver type and all bus pins. The chip icon shows the system status (network, memory, flash, bus counters).
 
-### Using it
+## Status
 
-1. Power the board up — it starts a Wi-Fi access point (`ESP-32-HD` by default).
-2. Connect your phone/laptop to it and open `http://192.168.4.1` (or whatever address your client gets).
-3. Tap **Search** (or **Display All**) to find modules on the bus, pick one, and start diagnosing.
+- **CAN diagnostics** work on real hardware.
+- **J1850-VPW** is complete in the firmware but not yet tested on a real J1850 bike.
+- **ECM map backup / restore** is tested against simulated ECMs (CAN also against reference bus logs), not yet on a real ECM.
+- J1850 trouble codes are shown as raw codes (no J1850 description database yet).
 
-## Project status
-
-Actively developed. The UDS/CAN transport layer, module scanning, DTC read/clear, live data, actuator tests, ECU identification, and the ABS guided-bleed and BCM security procedures are implemented and working against real hardware. Contributions — new module coverage, additional special functions, bug reports from real bikes — are welcome.
-
-Currently only CAN/UDS (ISO 14229 over ISO 15765-2) is implemented. **J1850 VPW** support, using a simple hardware interface, is coming very soon, to cover older HD modules that predate the CAN bus. **ECM map read/write for ECU tuning** is also planned for a future release.
+Reports from real bikes are very welcome.
 
 ## Safety
 
-This tool can energize ABS pump motors and solenoids, command relays and fuel pumps, and write security-relevant data (PINs, key FOB assignments) to vehicle modules. Only use it with the vehicle on a stand, wheels off the ground, by someone who understands what each function does. The guided procedures include built-in interlocks (e.g. refusing to actuate ABS valves while a wheel is turning), but they are not a substitute for following the on-screen safety checklist or for basic shop safety practice.
+This tool can run ABS pumps and valves, relays and the fuel pump, write security data (PIN, key fobs) and erase and rewrite the ECM calibration. Use it with the bike on a stand, ignition on, engine off unless a test says otherwise, and a battery charger connected for map writes. Always keep a map backup before a restore: a restore that stops in the middle leaves the ECM without a valid map until it is repeated. The guided procedures have built-in checks, but they do not replace the on-screen instructions or normal workshop safety.
 
 ## License
 
-GPL-3.0-or-later — see [`LICENSE`](LICENSE). Copyright © 2026 Henzulea Daniel email: zulea1@gmail.com
+GPL-3.0-or-later. See [`LICENSE`](LICENSE). Copyright © 2026 Henzulea Daniel email: zulea1@gmail.com

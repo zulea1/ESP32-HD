@@ -8,6 +8,30 @@
  * ============================================================================
  */
 
+// ELM327 mode: the device is either the diagnostic UI or an ELM327 adapter (ELM327 OFF | ON control).
+// In ELM327 mode the firmware still serves this page, /api/status, the settings / firmware-update /
+// reboot routes and the ELM endpoints, but answers every diagnostic route with 503 + header
+// X-ELM-Active. This page then shows only the header and the ELM327 view (#view-elm). The mode is
+// decided once at load (startUi); whenever the device turns out to be in the other mode than this
+// tab (switch pressed here or in another tab), the tab simply reloads into the right one.
+let elmModeActive = false;      // this tab is showing the ELM327 view
+let elmReloading = false;
+function elmReload() {
+  if (elmReloading) return;
+  elmReloading = true;
+  location.reload();
+}
+(function installElmFetchGuard() {
+  if (!window.fetch) return;
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function (...args) {
+    return origFetch(...args).then(resp => {
+      if (!elmModeActive && resp && resp.status === 503 && resp.headers && resp.headers.get('X-ELM-Active')) elmReload();
+      return resp;
+    });
+  };
+})();
+
 // Firmware identity: injected from src/config.h at build time, refreshed at runtime from /api/status.
 let fwVersion = '@@FW_VERSION@@';
 let fwBuild = '@@FW_BUILD@@';
@@ -64,6 +88,29 @@ let isReadingEcuInfo = false;
 let ecuInfoRunId = 0;
 let scanAllDtcRunId = 0;
 
+// Active bus: 'can' (ISO 14229/ISO 15765-2, default) or 'vpw' (SAE J1850-VPW, older pre-CAN HD
+// modules). The header's leftmost icon (toggleBusMode()) switches between them. Both buses share
+// the SAME module-list / dashboard / operation screens below - every shared function branches on
+// currentBus at its top rather than duplicating the view-switching markup.
+let currentBus = 'can';
+// Set while a bus switch POST is in flight (see setBusMode()). While true, applyStatusTelemetry()
+// ignores the server's active_bus field instead of trusting it - otherwise a /api/status poll that
+// was already in flight when the user clicked CAN/VPW can land AFTER the optimistic UI update but
+// BEFORE the backend has processed the switch, stomping currentBus back to the old bus for one
+// ~500ms poll cycle (visible as the toggle "jumping back" for half a second before settling).
+let busSwitchPending = false;
+// Per-module capability override (from the backend's "caps":{dtc,inputs,outputs,special} field on
+// search_modules/vpw_catalog) - keyed by idHex (upper-case), e.g. "0X10". CAN modules never carry a
+// "caps" field, so they keep falling through to the MODULES_WITHOUT_* static lists below; VPW
+// modules always carry one (populated server-side from the emulator's ds_count/act_count/spe_count),
+// since VPW capability differs per-module exactly the way CAN's does, just from different data.
+let moduleCapsOverride = {};
+function applyModuleCapsOverride(modules) {
+  (modules || []).forEach(m => {
+    const hex = String(m.idHex || m.id_hex || ('0x' + Number(m.id).toString(16).toUpperCase())).toUpperCase();
+    if (m.caps) moduleCapsOverride[hex] = m.caps;
+  });
+}
 // WebSocket & ECM (0x7E0) / ABS (0x7E1) / BCM (0x7E2) DID 0x0200 Live Stream State
 let telemetryWs = null;
 let ecmStreamActive = false;
@@ -113,18 +160,87 @@ function setTopScanModeActive(mode) {
 // their module-list card never shows a DTC badge; the Diagnostic Trouble Codes button (Read + Clear) is
 // hidden from their dashboard too.
 const MODULES_WITHOUT_DTC = ['0X7E3', '0X7E5'];
-function moduleSupportsDtc(idHex) { return MODULES_WITHOUT_DTC.indexOf(String(idHex || '').toUpperCase()) === -1; }
+function moduleSupportsDtc(idHex) {
+  const hex = String(idHex || '').toUpperCase();
+  const caps = moduleCapsOverride[hex];
+  if (caps) return !!caps.dtc;
+  return MODULES_WITHOUT_DTC.indexOf(hex) === -1;
+}
 // RHC (0x7E5) additionally has no special functions of its own. SCM (0x7D0) has neither special
 // functions nor output tests - no actuator/output tests, no special functions - unlike ECM/ABS/BCM
 // which support both.
 const MODULES_WITHOUT_SPECIAL = ['0X7E5', '0X7D0'];
-function moduleSupportsSpecial(idHex) { return MODULES_WITHOUT_SPECIAL.indexOf(String(idHex || '').toUpperCase()) === -1; }
+function moduleSupportsSpecial(idHex) {
+  const hex = String(idHex || '').toUpperCase();
+  const caps = moduleCapsOverride[hex];
+  if (caps) return !!caps.special;
+  return MODULES_WITHOUT_SPECIAL.indexOf(hex) === -1;
+}
 // RAD (0x7F1) likewise: special functions yes, no output tests, no live data.
 const MODULES_WITHOUT_OUTPUTS = ['0X7D0', '0X7F1', '0X7E3', '0X7E5'];
-function moduleSupportsOutputs(idHex) { return MODULES_WITHOUT_OUTPUTS.indexOf(String(idHex || '').toUpperCase()) === -1; }
+function moduleSupportsOutputs(idHex) {
+  const hex = String(idHex || '').toUpperCase();
+  const caps = moduleCapsOverride[hex];
+  if (caps) return !!caps.outputs;
+  return MODULES_WITHOUT_OUTPUTS.indexOf(hex) === -1;
+}
 // RAD (0x7F1) has no live input data (no DS/0x0200 stream), so hide Read Module Inputs for it.
 const MODULES_WITHOUT_INPUTS = ['0X7F1'];
-function moduleSupportsInputs(idHex) { return MODULES_WITHOUT_INPUTS.indexOf(String(idHex || '').toUpperCase()) === -1; }
+function moduleSupportsInputs(idHex) {
+  const hex = String(idHex || '').toUpperCase();
+  const caps = moduleCapsOverride[hex];
+  if (caps) return !!caps.inputs;
+  return MODULES_WITHOUT_INPUTS.indexOf(hex) === -1;
+}
+
+// Updates the segmented CAN/VPW toggle's pressed state + the bus-health line's static text
+// (applyStatusTelemetry() fills in the live counters on the next /api/status poll).
+function updateBusToggleUi() {
+  const canBtn = document.getElementById('btn-bus-can');
+  const vpwBtn = document.getElementById('btn-bus-vpw');
+  if (canBtn) canBtn.classList.toggle('active', currentBus === 'can');
+  if (vpwBtn) vpwBtn.classList.toggle('active', currentBus === 'vpw');
+}
+
+// Switches the main screen between the CAN/UDS bus and the J1850-VPW bus (the prominent CAN/VPW
+// segmented toggle in the global bar, next to Search/Display All). Both buses reuse the exact same
+// view-modules / view-dashboard / view-operation screens below - this just persists the choice to
+// the backend (POST /api/bus, which both buses' handlers are always-on for, so nothing needs
+// re-init - see TesterSettings::active_bus), resets back to the module list, and flips currentBus.
+function setBusMode(mode) {
+  const newBus = (mode === 'vpw') ? 'vpw' : 'can';
+  if (newBus === currentBus) return;
+
+  // Leave whichever module/operation screen is open on the OLD bus cleanly before switching.
+  if (currentActiveModule) { exitEcuModule(); }
+
+  currentBus = newBus;
+  moduleCapsOverride = {};   // caps are per-bus; clear the override map from the previous bus
+  updateBusToggleUi();
+
+  // See busSwitchPending's declaration: block any in-flight /api/status poll from overwriting
+  // currentBus with the (still old, for a moment) server value until this POST has actually landed.
+  busSwitchPending = true;
+  fetch('/api/bus', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `bus=${encodeURIComponent(currentBus)}`
+  }).catch(() => {})
+    .finally(() => { busSwitchPending = false; });
+
+  setTopScanModeActive('search');
+  const listEl = document.getElementById('modules-list');
+  const emptyEl = document.getElementById('modules-empty-state');
+  if (listEl) { listEl.innerHTML = ''; listEl.classList.add('hidden'); }
+  if (emptyEl) {
+    emptyEl.classList.remove('hidden');
+    emptyEl.innerHTML = (currentBus === 'vpw')
+      ? '<div class="empty-icon-pulse"><svg class="icon icon-lg text-orange" viewBox="0 0 24 24"><polyline points="2 12 6 12 9 20 15 4 18 12 22 12"/></svg></div>' +
+        '<p class="empty-text">J1850-VPW bus (older, pre-CAN Harley-Davidson modules). Tap <strong>Search</strong> to ping the catalog, or <strong>Display All</strong> to list every cataloged module.</p>'
+      : '<div class="empty-icon-pulse"><svg class="icon icon-lg text-orange" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></div>' +
+        '<p class="empty-text">Tap <strong>Search</strong> to detect modules, <strong>Scan DTC</strong> to detect &amp; read fault codes on all responding modules, or <strong>Display All</strong> to list all HD ECU addresses.</p>';
+  }
+}
 
 function buildDtcBadgeHtml(stateOrCount) {
   if (stateOrCount === undefined || stateOrCount === null) return '';
@@ -149,7 +265,7 @@ function updateModuleCardDtcBadge(idHex) {
 function executeSearchModules() {
   scanAllDtcRunId++;
   setTopScanModeActive('search');
-  
+
   const listEl = document.getElementById('modules-list');
   const emptyEl = document.getElementById('modules-empty-state');
   if (listEl) {
@@ -158,10 +274,9 @@ function executeSearchModules() {
   }
   if (emptyEl) {
     emptyEl.classList.remove('hidden');
-    emptyEl.innerHTML = `
-      <div class="scan-spinner"></div>
-      <p class="empty-text">Scanning the CAN bus via broadcast (0x7DF)… Waiting up to 2 seconds for ECU responses.</p>
-    `;
+    emptyEl.innerHTML = (currentBus === 'vpw')
+      ? `<div class="scan-spinner"></div><p class="empty-text">Probing J1850-VPW catalog modules (mode 0x20)…</p>`
+      : `<div class="scan-spinner"></div><p class="empty-text">Scanning the CAN bus via broadcast (0x7DF)… Waiting up to 2 seconds for ECU responses.</p>`;
   }
 
   isDiagOperationRunning = true;
@@ -170,12 +285,16 @@ function executeSearchModules() {
   const searchBtnLabel = document.getElementById('search-btn-label');
   if (searchBtnLabel) searchBtnLabel.textContent = 'Searching...';
 
+  // /api/uds/search_modules is bus-dispatched server-side (TesterSettings::active_bus): on the VPW
+  // bus it probes the 5 cataloged J1850 addresses (mode 0x20) instead of the CAN 0x7DF broadcast,
+  // but returns the exact same modules[] JSON shape, so this one fetch/render path serves both buses.
   fetch('/api/uds/search_modules', { method: 'POST' })
     .then(response => response.json())
     .then(data => {
       isDiagOperationRunning = false;
       if (searchBtnLabel) searchBtnLabel.textContent = 'Search';
       if (data && data.ok && data.modules && data.modules.length > 0) {
+        applyModuleCapsOverride(data.modules);
         renderModulesList(orderModulesCanonical(data.modules));
       } else {
         renderNoModulesFound();
@@ -201,10 +320,9 @@ async function executeScanAllDtc() {
   }
   if (emptyEl) {
     emptyEl.classList.remove('hidden');
-    emptyEl.innerHTML = `
-      <div class="scan-spinner"></div>
-      <p class="empty-text">Detecting responding HD ECUs (0x7DF broadcast) and scanning DTCs across all active modules…</p>
-    `;
+    emptyEl.innerHTML = (currentBus === 'vpw')
+      ? `<div class="scan-spinner"></div><p class="empty-text">Probing J1850-VPW catalog modules (mode 0x20) and scanning DTCs across all responding modules…</p>`
+      : `<div class="scan-spinner"></div><p class="empty-text">Detecting responding HD ECUs (0x7DF broadcast) and scanning DTCs across all active modules…</p>`;
   }
 
   isDiagOperationRunning = true;
@@ -225,6 +343,7 @@ async function executeScanAllDtc() {
       return;
     }
 
+    applyModuleCapsOverride(searchData.modules);
     const detectedModules = orderModulesCanonical(searchData.modules);
     detectedModules.forEach(moduleEntry => {
       const moduleHex = moduleEntry.idHex || moduleEntry.id_hex || ('0x' + Number(moduleEntry.id).toString(16).toUpperCase());
@@ -279,11 +398,14 @@ function renderNoModulesFound() {
   }
   if (emptyEl) {
     emptyEl.classList.remove('hidden');
+    const detail = (currentBus === 'vpw')
+      ? 'J1850-VPW catalog probe (mode 0x20) completed with 0 responses. Check the VPW transceiver wiring (TX/RX pins in Settings) and verify motorcycle ignition is set to ON.'
+      : 'Broadcast scan (0x7DF) completed with 0 responses. Check CAN bus cable and verify motorcycle ignition is set to ON.';
     emptyEl.innerHTML = `
       <div class="empty-icon-pulse">
         <svg class="icon icon-lg text-rose" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
       </div>
-      <p class="empty-text"><strong style="color:#f43f5e;">No ECU modules responded.</strong> Broadcast scan (0x7DF) completed with 0 responses. Check CAN bus cable and verify motorcycle ignition is set to ON.</p>
+      <p class="empty-text"><strong style="color:#f43f5e;">No ECU modules responded.</strong> ${detail}</p>
     `;
   }
 }
@@ -299,6 +421,22 @@ function executeDisplayAllModules() {
 
   setTopScanModeActive('all');
   fetch('/api/uds/module/exit', { method: 'POST' }).catch(() => {});
+
+  if (currentBus === 'vpw') {
+    // VPW "Display All" = the static 5-module J1850 catalog, unpinged (CAN's ALL_HD_MODULES analogue).
+    fetch('/api/uds/vpw_catalog', { method: 'GET' })
+      .then(response => response.json())
+      .then(data => {
+        if (data && data.ok && data.modules && data.modules.length > 0) {
+          applyModuleCapsOverride(data.modules);
+          renderModulesList(data.modules);
+        } else {
+          renderNoModulesFound();
+        }
+      })
+      .catch(() => renderNoModulesFound());
+    return;
+  }
 
   renderModulesList(ALL_HD_MODULES);
 }
@@ -410,7 +548,8 @@ function enterEcuModule(idHex, acronym, fullName) {
 function exitEcuModule() {
   stopEcmLiveStream0200();
   if (currentActiveOperation === 'outputs') {
-    cleanupModuleOutputs();
+    if (currentBus === 'vpw') { fetch('/api/uds/outputs/cleanup', { method: 'POST' }).catch(() => {}); }
+    else cleanupModuleOutputs();
   }
   ecuInfoRunId++;
   isReadingEcuInfo = false;
@@ -432,9 +571,10 @@ function navigateToOperation(op) {
   if (op === 'inputs') inputsResetCache();     // never show a previous read when the page opens
   stopEcmLiveStream0200();
   if (currentActiveOperation === 'outputs' && op !== 'outputs') {
-    cleanupModuleOutputs();
+    if (currentBus === 'vpw') { fetch('/api/uds/outputs/cleanup', { method: 'POST' }).catch(() => {}); }
+    else cleanupModuleOutputs();
   }
-  if (currentActiveOperation === 'special' && op !== 'special') ecmSpcExit(false);
+  if (currentActiveOperation === 'special' && op !== 'special' && currentBus === 'can') ecmSpcExit(false);
   currentActiveOperation = op;
   ecuInfoRunId++;
   isReadingEcuInfo = false;
@@ -472,9 +612,10 @@ function navigateToOperation(op) {
 function exitOperationToDashboard() {
   stopEcmLiveStream0200();
   if (currentActiveOperation === 'outputs') {
-    cleanupModuleOutputs();
+    if (currentBus === 'vpw') { fetch('/api/uds/outputs/cleanup', { method: 'POST' }).catch(() => {}); }
+    else cleanupModuleOutputs();
   }
-  if (currentActiveOperation === 'special') ecmSpcExit(false);
+  if (currentActiveOperation === 'special' && currentBus === 'can') ecmSpcExit(false);
   currentActiveOperation = null;
   ecuInfoRunId++;
   isReadingEcuInfo = false;
@@ -570,22 +711,32 @@ async function executeReadEcuInfo() {
             <td class="ecu-val-cell"><div id="info-val-${itemIndex}" class="input-table info-val">Waiting...</div></td>
           </tr>`).join('');
       }
-      // 2) Read the items one by one.
-      for (let itemIndex = 0; itemIndex < plan.items.length; itemIndex++) {
-        if (myRunId !== ecuInfoRunId) return;
-        const inputEl = document.getElementById('info-val-' + itemIndex);
-        if (inputEl) inputEl.textContent = 'Reading...';
-        let value = 'N/A';
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            const itemResponse = await fetch(`/api/ecu/info/item?id=${encodeURIComponent(targetModId)}&i=${itemIndex}`, { method: 'POST', cache: 'no-store' });
-            const itemData = await itemResponse.json();
-            if (itemData && itemData.ok) { value = itemData.value || 'N/A'; break; }
-          } catch (itemFetchError) { /* retry once */ }
-          await sleepMs(80);
+      if (Array.isArray(plan.values) && plan.values.length === plan.items.length) {
+        // VPW: the plan already read and cached every value in one pass - populate all rows straight
+        // from the plan response, with no per-item round-trips (those sequential HTTP requests on the
+        // single-threaded server were the main cost of this page, not the ~10 ms VPW reads).
+        for (let itemIndex = 0; itemIndex < plan.items.length; itemIndex++) {
+          const inputEl = document.getElementById('info-val-' + itemIndex);
+          if (inputEl) inputEl.textContent = plan.values[itemIndex] || 'N/A';
         }
-        if (myRunId !== ecuInfoRunId) return;
-        if (inputEl) inputEl.textContent = value;
+      } else {
+        // 2) CAN: read the items one by one (each is its own 0x22 ReadDataByIdentifier).
+        for (let itemIndex = 0; itemIndex < plan.items.length; itemIndex++) {
+          if (myRunId !== ecuInfoRunId) return;
+          const inputEl = document.getElementById('info-val-' + itemIndex);
+          if (inputEl) inputEl.textContent = 'Reading...';
+          let value = 'N/A';
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const itemResponse = await fetch(`/api/ecu/info/item?id=${encodeURIComponent(targetModId)}&i=${itemIndex}`, { method: 'POST', cache: 'no-store' });
+              const itemData = await itemResponse.json();
+              if (itemData && itemData.ok) { value = itemData.value || 'N/A'; break; }
+            } catch (itemFetchError) { /* retry once */ }
+            await sleepMs(80);
+          }
+          if (myRunId !== ecuInfoRunId) return;
+          if (inputEl) inputEl.textContent = value;
+        }
       }
     } else {
       // Module without a database list (or older firmware): classic four identification DIDs.
@@ -608,7 +759,15 @@ async function executeReadEcuInfo() {
         await sleepMs(50);
       }
     }
-    if (myRunId === ecuInfoRunId) await loadVehicleInfo(targetModId, myRunId);
+    if (myRunId === ecuInfoRunId) {
+      if (plan && plan.vehicle) {
+        // VPW: the decoded Vehicle block came inline in the plan response - render it directly,
+        // no separate /api/ecu/vin round-trip (that was the last ~1 s of this page).
+        renderVehicleBlock(plan.vehicle);
+      } else {
+        await loadVehicleInfo(targetModId, myRunId);
+      }
+    }
   } catch (err) {
     if (myRunId === ecuInfoRunId) {
       fallbackEcuInfo();
@@ -625,7 +784,36 @@ async function executeReadEcuInfo() {
   }
 }
 
-// Vehicle block (System / Manufacturer / Model / EngType / Year / Country / VIN), decoded in firmware from the VIN.
+// Render the Vehicle block (System / Manufacturer / Model / EngType / Year / Country / VIN) from an
+// already-decoded vin/vehicle object. Shared by the VPW path (object comes inline in the plan
+// response - no extra round-trip) and the CAN path (object comes from /api/ecu/vin).
+function renderVehicleBlock(vinData) {
+  const vehicleBlock = document.getElementById('ecu-vehicle-block');
+  if (!vehicleBlock) return;
+  if (!vinData) { vehicleBlock.innerHTML = ''; return; }
+  const systemName = (currentActiveModule && (currentActiveModule.name || currentActiveModule.shortName)) || '';
+  const vehicleRows = [['System', systemName]];
+  const hasVin = !!(vinData.vin && vinData.vin.length >= 11);
+  if (vinData.found) {
+    vehicleRows.push(['Manufacturer', vinData.manufacturer], ['Model', vinData.model + (vinData.type ? ' (' + vinData.type + ')' : '')],
+              ['EngType', vinData.engine], ['Year', vinData.year ? String(vinData.year) : (vinData.range || '')], ['Country', vinData.country]);
+  } else if (hasVin) {
+    vehicleRows.push(['Model', 'VIN not in database']);
+  }
+  if (hasVin) {
+    // VPW: ABS/TSSM/SPEEDO/INS/SPDM have no VIN of their own, so it's sourced from the EFI/ECM -
+    // note that so the reading isn't mistaken for this module's own field.
+    const vinLabel = (vinData.vinsrc && vinData.vinsrc !== 'module') ? 'VIN (from ECM)' : 'VIN';
+    vehicleRows.push([vinLabel, vinData.vin]);
+  } else {
+    vehicleRows.push(['VIN', 'not available (read ECM first)']);
+  }
+  vehicleBlock.innerHTML = '<div class="veh-card"><div class="veh-title">Vehicle</div>' +
+    vehicleRows.filter(vehicleRow => vehicleRow[1]).map(vehicleRow => `<div class="veh-row"><span>${spcEsc(vehicleRow[0])}</span><b>${spcEsc(vehicleRow[1])}</b></div>`).join('') + '</div>';
+}
+
+// CAN path: fetch + decode the VIN, then render the Vehicle block. (VPW gets the same decoded object
+// inline in the plan response, so it renders directly via renderVehicleBlock without this fetch.)
 async function loadVehicleInfo(modId, runId) {
   const vehicleBlock = document.getElementById('ecu-vehicle-block');
   if (!vehicleBlock) return;
@@ -636,18 +824,7 @@ async function loadVehicleInfo(modId, runId) {
     if (vinResponse.status !== 404) vinData = await vinResponse.json();
   } catch (vinFetchError) { vinData = null; }
   if (runId !== ecuInfoRunId) return;
-  if (!vinData || !vinData.ok) { vehicleBlock.innerHTML = ''; return; }
-  const systemName = (currentActiveModule && (currentActiveModule.name || currentActiveModule.shortName)) || '';
-  const vehicleRows = [['System', systemName]];
-  if (vinData.found) {
-    vehicleRows.push(['Manufacturer', vinData.manufacturer], ['Model', vinData.model + (vinData.type ? ' (' + vinData.type + ')' : '')],
-              ['EngType', vinData.engine], ['Year', vinData.year ? String(vinData.year) : (vinData.range || '')], ['Country', vinData.country]);
-  } else {
-    vehicleRows.push(['Model', 'VIN not in database']);
-  }
-  vehicleRows.push(['VIN', vinData.vin]);
-  vehicleBlock.innerHTML = '<div class="veh-card"><div class="veh-title">Vehicle</div>' +
-    vehicleRows.filter(vehicleRow => vehicleRow[1]).map(vehicleRow => `<div class="veh-row"><span>${spcEsc(vehicleRow[0])}</span><b>${spcEsc(vehicleRow[1])}</b></div>`).join('') + '</div>';
+  renderVehicleBlock(vinData && vinData.ok ? vinData : null);
 }
 
 function fallbackEcuInfo() {
@@ -1082,7 +1259,7 @@ function renderNoEcuResponseDtc() {
         <svg class="icon icon-lg text-rose" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
       </div>
       <p class="text-rose font-semibold" style="color:#f43f5e;font-weight:700;font-size:13.5px;">No ECU Response</p>
-      <p style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">No reply received from ${modStr} on CAN bus. Verify diagnostic harness connection and ensure ignition switch is set to IGN/RUN.</p>
+      <p style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">No reply received from ${modStr} on the ${currentBus === 'vpw' ? 'J1850-VPW' : 'CAN'} bus. Verify diagnostic harness connection and ensure ignition switch is set to IGN/RUN.</p>
     </div>
   `;
 }
@@ -1165,7 +1342,7 @@ function executeClearDtcNow() {
         feedbackBox.style.background = 'rgba(244,63,94,0.12)';
         feedbackBox.style.border = '1px solid rgba(244,63,94,0.3)';
         feedbackBox.style.color = '#f43f5e';
-        feedbackBox.textContent = `Clear Failed: No ECU Response. Module ${currentActiveModule.acronym} (${currentActiveModule.idHex}) did not acknowledge Service 0x14 on CAN bus.`;
+        feedbackBox.textContent = `Clear Failed: No ECU Response. Module ${currentActiveModule.acronym} (${currentActiveModule.idHex}) did not acknowledge Service 0x14 on the ${currentBus === 'vpw' ? 'J1850-VPW' : 'CAN'} bus.`;
       }
     })
     .catch(() => {
@@ -1176,7 +1353,7 @@ function executeClearDtcNow() {
       feedbackBox.style.background = 'rgba(244,63,94,0.12)';
       feedbackBox.style.border = '1px solid rgba(244,63,94,0.3)';
       feedbackBox.style.color = '#f43f5e';
-      feedbackBox.textContent = `Clear Failed: No ECU Response. Module ${currentActiveModule.acronym} (${currentActiveModule.idHex}) did not acknowledge Service 0x14 on CAN bus.`;
+      feedbackBox.textContent = `Clear Failed: No ECU Response. Module ${currentActiveModule.acronym} (${currentActiveModule.idHex}) did not acknowledge Service 0x14 on the ${currentBus === 'vpw' ? 'J1850-VPW' : 'CAN'} bus.`;
     });
 }
 
@@ -1723,9 +1900,1035 @@ function updateEcmInputs0200Dom(dataObj) {
   }
 }
 
+// ----------------------------------------------------------------------------
+// J1850-VPW generic operation views (Inputs / Outputs / Special Functions).
+// Unlike the CAN side - whose live-data/actuator/special screens are bespoke per module with
+// fixed, hardcoded fields (ECM's 41 named parameters, ABS's actuator list, etc.) - every VPW
+// module is driven from the SAME catalog shape (VpwDsItem[]/VpwActDef[]/VpwSpeDef[], see
+// src/vpw/modules/vpw_catalog_types.h), so one generic renderer per screen serves ECM/ABS/TSSM/
+// SPEEDO/RADIO alike; "what each module supports" comes entirely from the backend's catalog-
+// derived item lists/caps, never hardcoded here. These reuse the exact same #op-content-container,
+// view-operation screen and dashboard/back-button chrome as the CAN side (navigateToOperation()
+// above dispatches into these only for the three screens that are genuinely module-shaped;
+// ecu_info/read_dtc are already bus-agnostic and reuse the CAN renderers unchanged) - and deliberately
+// reuse the CAN side's own CSS classes (ecm-inputs-grid/ecm-input-row, ecm-telemetry-toolbar,
+// ecm-stream-badge, actuator-list-wrap/actuator-row-card/actuator-title/out-btns, actuator-banner)
+// so a VPW module's dashboard looks and behaves like a CAN module's, not like a separate product.
+// There is no per-module profile picker here any more - VpwHandler::activeProfileForAddr() auto-
+// detects the right catalog profile from the ECU itself (ECM's 3C06 signature / TSSM's Parts
+// Number), exactly like the CAN side's own silent auto-detect (EcmOutputs::enter() et al.) - the
+// backend ignores any profile a client might send, so there is nothing for this UI to pick.
+// ----------------------------------------------------------------------------
+
+// --- Live Module Inputs -----------------------------------------------------------------------
+let vpwInputsPollTimer = null;
+let vpwInputsStreamPaused = false;
+let vpwInputsStreamFrameCount = 0;   // for the LIVE (#N) badge, same convention as CAN's genStreamFrameCount
+
+function vpwRenderInputsView(container) {
+  vpwStopAllPolling();   // kill any poller left running by whatever VPW page was open before this one
+  const modHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const modAbbr = currentActiveModule ? (currentActiveModule.acronym || modHex) : 'VPW';
+  vpwInputsStreamPaused = false;
+  container.innerHTML = `
+    <div class="results-card" id="vpw-inputs-card" data-module="${modHex}">
+      <div class="results-header-row ecm-telemetry-toolbar">
+        <div><span class="results-title">${modAbbr} Live Module Inputs</span></div>
+        <div class="inputs-toolbar-controls">
+          <div class="inputs-toolbar-buttons">
+            <button type="button" class="btn btn-primary btn-xs btn-read-now" onclick="vpwLoadInputs()">
+              <span>Read Now</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-toggle-vpw-stream" onclick="vpwToggleInputsStream()">
+              <span id="btn-toggle-vpw-stream-lbl">Pause</span>
+            </button>
+          </div>
+          <span class="ecm-stream-badge" id="vpw-stream-status-badge">
+            <span class="ecm-stream-dot"></span>
+            <span id="vpw-stream-status-text">LIVE</span>
+          </span>
+        </div>
+      </div>
+      <div class="ecm-inputs-grid" id="vpw-inputs-grid" data-module="${modHex}">
+        <div class="ecm-input-row"><span class="ecm-input-label">Reading live data...</span></div>
+      </div>
+    </div>
+  `;
+  vpwStartInputsStream();
+}
+
+function vpwStartInputsStream() {
+  vpwStopInputsStream();
+  vpwInputsStreamFrameCount = 0;
+  vpwLoadInputs();
+  vpwInputsPollTimer = setInterval(() => { if (!vpwInputsStreamPaused) vpwLoadInputs(); }, 900);
+}
+
+function vpwStopInputsStream() {
+  if (vpwInputsPollTimer) { clearInterval(vpwInputsPollTimer); vpwInputsPollTimer = null; }
+  vpwStopOutputsTelemetry();   // this is also the generic "leaving a VPW live-polling page" cleanup hook
+}
+
+// Stop EVERY VPW background poller (Live Inputs' 900ms stream + Outputs' 3s telemetry poll). VPW is
+// a single half-duplex bus with no request/response sequence IDs, so a poller left running after its
+// own page is left behind (e.g. Outputs -> Special Functions, bypassing the Inputs page entirely)
+// fires concurrent reads that collide with whatever the new page is doing - reported as Special
+// Functions (seen on Radio, but bus-wide) intermittently failing to read once Outputs' telemetry
+// poll shipped. Every VPW page-render function calls this first, so only ONE poller (if any) is ever
+// alive for the module's whole UI, not per-page.
+function vpwStopAllPolling() {
+  vpwStopInputsStream();
+}
+
+function vpwToggleInputsStream() {
+  vpwInputsStreamPaused = !vpwInputsStreamPaused;
+  const badge = document.getElementById('vpw-stream-status-badge');
+  const badgeTxt = document.getElementById('vpw-stream-status-text');
+  const lbl = document.getElementById('btn-toggle-vpw-stream-lbl');
+  if (badge) badge.classList.toggle('paused', vpwInputsStreamPaused);
+  if (badgeTxt) badgeTxt.textContent = vpwInputsStreamPaused ? 'PAUSED' : 'LIVE';
+  if (lbl) lbl.textContent = vpwInputsStreamPaused ? 'Resume' : 'Pause';
+}
+
+// Same "ecm-state-pill" badge CAN's own module-inputs pages use for a discrete value (On/off,
+// Disarmed, In Neutral, ...) instead of a bare number - VPW_FLAG becomes a pill ("On" highlighted
+// orange when set, "off" green when clear, matching CAN's own on/off convention) and a resolved
+// ENUM option text becomes a plain green pill (no per-item semantics to color it further, like
+// CAN's own generic/unclassified discrete values default to green).
+function vpwFormatInputValue(it) {
+  if (it.text) return `<span class="ecm-state-pill state-green">${spcEsc(it.text)}</span>`;        // ENUM resolved to option text server-side
+  if (it.kind === 2) {                                                                              // VPW_FLAG
+    const on = Number(it.value) !== 0;
+    return `<span class="ecm-state-pill ${on ? 'state-orange' : 'state-green'}">${on ? 'On' : 'off'}</span>`;
+  }
+  return Number(it.value).toFixed(2) + (it.unit ? (' ' + spcEsc(it.unit)) : '');
+}
+
+function vpwLoadInputs() {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  fetch(`/api/uds/inputs?id=${encodeURIComponent(idHex)}`, { method: 'POST' })
+    .then(r => r.json())
+    .then(data => {
+      const grid = document.getElementById('vpw-inputs-grid');
+      if (!grid) return;
+      if (data && data.ok && data.items && data.items.length > 0) {
+        // kind 2 = VPW_FLAG: a bare 0.0/1.0 engineering value - show it the way a special function's
+        // own option dropdown already does ("Yes"/"No"), not a brute "1.00", same fix as the special-
+        // function Current line below. Every other kind keeps its scaled numeric + unit display.
+        grid.innerHTML = data.items.map(it => `
+          <div class="ecm-input-row">
+            <span class="ecm-input-label">${spcEsc(it.name)}</span>
+            <div class="ecm-input-val-wrap">${it.ok ? vpwFormatInputValue(it) : 'N/A'}</div>
+          </div>`).join('');
+        vpwInputsStreamFrameCount++;
+        const badgeTxt = document.getElementById('vpw-stream-status-text');
+        if (badgeTxt && !vpwInputsStreamPaused) badgeTxt.textContent = `LIVE (#${vpwInputsStreamFrameCount})`;
+      } else {
+        grid.innerHTML = `<div class="ecm-input-row"><span class="ecm-input-label">No ECU Response.</span></div>`;
+      }
+    })
+    .catch(() => {
+      const grid = document.getElementById('vpw-inputs-grid');
+      if (grid) grid.innerHTML = `<div class="ecm-input-row"><span class="ecm-input-label">No ECU Response.</span></div>`;
+    });
+}
+
+// --- Actuator Tests (Module Outputs) ----------------------------------------------------------
+// Same visual language CAN's non-database output tests use: actuator-row-card / actuator-title /
+// out-btns / btn-actuator, with a transient ecm-state-pill while a test is running (CAN modules
+// get that pill from a live /status poll; VPW has no such endpoint, so the pill here just reflects
+// what was last clicked rather than a backend-confirmed state).
+function vpwRenderOutputsView(container) {
+  vpwStopAllPolling();   // kill any poller left running by whatever VPW page was open before this one
+  const modHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const modAbbr = currentActiveModule ? (currentActiveModule.acronym || modHex) : 'VPW';
+  container.innerHTML = `
+    <div class="results-card" id="vpw-outputs-card" data-module="${modHex}">
+      <div class="results-header-row ecm-telemetry-toolbar">
+        <div><span class="results-title">${modAbbr} Module Outputs</span></div>
+        <div class="tool-wrap" id="vpw-out-telemetry">
+          <span class="ecm-state-pill state-green" id="vpw-out-batt" style="display:none"></span>
+          <span class="ecm-state-pill state-green" id="vpw-out-rpm" style="display:none"></span>
+          <button type="button" class="btn btn-secondary btn-xs" onclick="vpwOutputsReturnAll()"><span>Return All to ECU</span></button>
+        </div>
+      </div>
+      <div id="vpw-act-msg" class="actuator-banner banner-ok">Loading output tests from the ${modAbbr}...</div>
+      <div class="actuator-list-wrap" id="vpw-act-body"></div>
+    </div>
+  `;
+  vpwLoadActuators();
+  vpwStartOutputsTelemetry();
+}
+
+// VPW has no CAN-style always-on background telemetry stream or UDS session concept to drive a
+// BATT/ENGINE/SESSION bar like CAN's ecmout- header, so this reads whatever THIS module's own
+// live-data stream actually reports (ECM: battery + engine run/rpm; ABS: battery only; TSSM/
+// SPEEDO/RADIO have no live-data stream at all and get no pills here) once, when the Outputs page
+// is opened - "Return All to ECU" is always shown since it's a local, catalog-driven action that
+// needs no live data.
+//
+// This USED to re-poll every 3s (setInterval), but VPW is a single-wire half-duplex bus served by
+// a single-threaded WebServer: a telemetry poll firing while an actuator ON/OFF POST is also being
+// processed/queued serializes onto the same bus and the same request handler, which was observed
+// to stall the "Activating.../Deactivating..." banner for 10-20+ seconds on real hardware. A single
+// read on page-entry still shows BATT/ENGINE context without competing with actuator commands.
+let vpwOutTelemetryPollTimer = null;
+function vpwStartOutputsTelemetry() {
+  vpwStopOutputsTelemetry();
+  vpwLoadOutputsTelemetry();
+}
+function vpwStopOutputsTelemetry() {
+  if (vpwOutTelemetryPollTimer) { clearInterval(vpwOutTelemetryPollTimer); vpwOutTelemetryPollTimer = null; }
+}
+function vpwLoadOutputsTelemetry() {
+  const battEl = document.getElementById('vpw-out-batt');
+  const rpmEl = document.getElementById('vpw-out-rpm');
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  if (!battEl || !rpmEl) return;
+  fetch(`/api/uds/inputs?id=${encodeURIComponent(idHex)}`, { method: 'POST' })
+    .then(r => r.json())
+    .then(data => {
+      if (!data || !data.ok || !data.items) return;
+      // Update the two existing pills in place rather than rebuilding the toolbar's HTML, so a
+      // periodic refresh doesn't keep prepending duplicate pills in front of the button each poll.
+      const find = names => data.items.find(it => it.ok && names.indexOf(it.name) !== -1);
+      const batt = find(['Battery voltage', 'Battery Voltage', 'System power']);
+      const runFlag = find(['Engine run', 'Run Mode Flag']);
+      const rpm = find(['Engine speed', 'Engine Speed']);
+      if (batt) {
+        const v = Number(batt.value);
+        battEl.style.display = '';
+        battEl.className = 'ecm-state-pill ' + ((v > 1 && v < 11.8) ? 'state-red' : 'state-green');
+        battEl.textContent = `BATT: ${v.toFixed(1)} V`;
+      } else { battEl.style.display = 'none'; }
+      if (runFlag) {
+        const running = Number(runFlag.value) !== 0;
+        const rpmTxt = rpm ? ` ${Number(rpm.value).toFixed(0)} rpm` : '';
+        rpmEl.style.display = '';
+        rpmEl.className = 'ecm-state-pill ' + (running ? 'state-red' : 'state-green');
+        rpmEl.textContent = running ? 'ENGINE RUNNING' + rpmTxt : 'ENGINE OFF' + rpmTxt;
+      } else { rpmEl.style.display = 'none'; }
+    })
+    .catch(() => {});
+}
+
+function vpwOutputsReturnAll() {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const msg = document.getElementById('vpw-act-msg');
+  fetch(`/api/uds/vpw_actuators?id=${encodeURIComponent(idHex)}`, { method: 'GET' })
+    .then(r => r.json())
+    .then(data => {
+      if (!data || !data.ok || !data.items) return;
+      if (msg) { msg.textContent = 'Returning all outputs to ECU control...'; msg.className = 'actuator-banner banner-ok'; }
+      return data.items.reduce((chain, it) => chain.then(() => vpwRunActuator(it.idx, false)), Promise.resolve());
+    })
+    .then(() => { if (msg) { msg.textContent = 'All outputs returned to ECU control.'; msg.className = 'actuator-banner banner-ok'; } })
+    .catch(() => {});
+}
+
+function vpwLoadActuators() {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const modAbbr = currentActiveModule ? (currentActiveModule.acronym || idHex) : 'VPW';
+  fetch(`/api/uds/vpw_actuators?id=${encodeURIComponent(idHex)}`, { method: 'GET' })
+    .then(r => r.json())
+    .then(data => {
+      const body = document.getElementById('vpw-act-body');
+      const msg = document.getElementById('vpw-act-msg');
+      if (!body) return;
+      if (!data || !data.ok || !data.items || data.items.length === 0) {
+        if (msg) { msg.textContent = `This module has no actuator tests.`; msg.className = 'actuator-banner banner-warn'; }
+        body.innerHTML = '';
+        return;
+      }
+      if (msg) { msg.textContent = `Output tests ready for the ${modAbbr}.`; msg.className = 'actuator-banner banner-ok'; }
+      body.innerHTML = data.items.map(it => {
+        const unit = it.unit ? ` <span class="spc-unit">${spcEsc(it.unit)}</span>` : '';
+        // ADJUST actuators (e.g. ECM Idle speed control, rpm) are a value you read/write, not an
+        // on/off toggle: show Current + a value field with its unit + Read / Write.
+        const controls = it.adjustable
+          ? `<div class="out-btns">
+               <input type="number" min="${it.vmin}" max="${it.vmax}" value="${it.vmin}" id="vpw-act-val-${it.idx}" data-unit="${spcEsc(it.unit || '')}" class="input-dark" style="min-width:70px;">${unit}
+               <button type="button" class="btn btn-secondary" onclick="vpwReadActuator(${it.idx})"><span>Read</span></button>
+               <button type="button" class="btn-actuator" onclick="vpwRunActuator(${it.idx}, true)"><span>Write</span></button>
+             </div>`
+          : `<div class="out-btns">
+               <button type="button" class="btn-actuator" onclick="vpwRunActuator(${it.idx}, true)"><span>ON</span></button>
+               <button type="button" class="btn btn-secondary" onclick="vpwRunActuator(${it.idx}, false)"><span>OFF</span></button>
+             </div>`;
+        const curLine = it.adjustable
+          ? `<div class="spc-state" id="vpw-act-cur-${it.idx}" style="margin:2px 0 6px">Current: not read</div>` : '';
+        return `
+        <div class="actuator-row-card out-row" id="vpw-act-row-${it.idx}">
+          <div class="out-head">
+            <div class="actuator-title">${spcEsc(it.name)}</div>
+            <span class="ecm-state-pill state-green" id="vpw-act-pill-${it.idx}">ECU CONTROL</span>
+          </div>
+          ${curLine}
+          ${controls}
+        </div>`;
+      }).join('');
+    })
+    .catch(() => {
+      const body = document.getElementById('vpw-act-body');
+      const msg = document.getElementById('vpw-act-msg');
+      if (msg) { msg.textContent = 'No ECU Response.'; msg.className = 'actuator-banner banner-error'; }
+      if (body) body.innerHTML = '';
+    });
+}
+
+function vpwRunActuator(idx, turnOn) {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const valEl = document.getElementById('vpw-act-val-' + idx);
+  const value = valEl ? (parseInt(valEl.value, 10) || 0) : 0;
+  const msg = document.getElementById('vpw-act-msg');
+  const pill = document.getElementById('vpw-act-pill-' + idx);
+  if (msg) { msg.textContent = turnOn ? 'Activating...' : 'Deactivating...'; msg.className = 'actuator-banner banner-ok'; }
+  const body = `id=${encodeURIComponent(idHex)}&act=${idx}&state=${turnOn ? 1 : 0}&value=${value}`;
+  return fetch('/api/uds/outputs', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body })
+    .then(r => r.json())
+    .then(data => {
+      if (msg) { msg.textContent = data.message || (data.ok ? 'OK' : 'Failed'); msg.className = 'actuator-banner ' + (data.ok ? 'banner-ok' : 'banner-error'); }
+      if (pill && data.ok) {
+        pill.textContent = turnOn ? 'ON' : 'ECU CONTROL';
+        pill.className = 'ecm-state-pill ' + (turnOn ? 'state-orange' : 'state-green');
+      }
+      // For an ADJUST actuator (Write), reflect the just-written value on the Current line.
+      const curEl = document.getElementById('vpw-act-cur-' + idx);
+      if (curEl && data.ok && valEl) curEl.textContent = 'Current: ' + value + (valEl.dataset.unit ? ' ' + valEl.dataset.unit : '');
+    })
+    .catch(() => { if (msg) { msg.textContent = 'No ECU Response'; msg.className = 'actuator-banner banner-error'; } });
+}
+
+// Read the current value of an ADJUST actuator (e.g. ECM Idle speed control -> live rpm).
+function vpwReadActuator(idx) {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const curEl = document.getElementById('vpw-act-cur-' + idx);
+  const valEl = document.getElementById('vpw-act-val-' + idx);
+  if (curEl) curEl.textContent = 'Current: reading...';
+  return fetch(`/api/uds/vpw_actuator_read?id=${encodeURIComponent(idHex)}&act=${idx}`, { method: 'POST' })
+    .then(r => r.json())
+    .then(data => {
+      const unit = valEl && valEl.dataset.unit ? ' ' + valEl.dataset.unit : '';
+      if (data && data.ok) {
+        if (curEl) curEl.textContent = 'Current: ' + data.value + unit;
+        if (valEl) valEl.value = data.value;
+      } else {
+        if (curEl) curEl.innerHTML = `Current: <span class="spc-err">${spcEsc((data && data.message) || 'not available')}</span>`;
+      }
+    })
+    .catch(() => { if (curEl) curEl.innerHTML = 'Current: <span class="spc-err">No ECU Response</span>'; });
+}
+
+// --- Special Functions -------------------------------------------------------------------------
+// Same collapsible-card UX as CAN's generic special-function renderer (ecmSpcBuild/ecmSpcToggle),
+// and the same dedicated PIN / Key-FOB cards as CAN's BCM (fobBlocks/fobSerialInput/hdConfirm/
+// hdAlert/hdWait/hdWaitClose reused as-is - they're generic, not BCM-specific). A function is a
+// closed .spc-fn card with a name + caret; opening it reads its current value once (nothing to
+// read for a pure action) - never every function at once, except via "Read all".
+// There is no manual "Security Unlock" button any more: a function the catalog marks `secure`
+// (today, only ECM's) is unlocked automatically by the backend right before it runs the exchange
+// (VpwHandler::readSpecialVpw/writeSpecialVpw - see vpw_handler.cpp), exactly like a real tester
+// would, so Read/Write just works or reports a failed unlock - nothing for the operator to do first.
+let vpwSpeCat = null;     // last-loaded catalog, so vpwSpeToggle can look up a function's kind/opts
+let vpwPinIdx = -1, vpwFob1Idx = -1, vpwFob2Idx = -1, vpwVinIdx = -1;   // catalog indices of the text-shaped entries
+let vpwPinOrig = null;
+let vpwFobOrig = { f1: null, f2: null };
+let vpwSpcReadAllDone = false;
+
+function vpwRenderSpecialView(container) {
+  vpwStopAllPolling();   // kill any poller left running by whatever VPW page was open before this one
+  const modHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const modAbbr = currentActiveModule ? (currentActiveModule.acronym || modHex) : 'VPW';
+  container.innerHTML = `
+    <div class="results-card" id="vpw-special-card" data-module="${modHex}">
+      <div class="results-header-row ecm-telemetry-toolbar">
+        <div><span class="results-title">${modAbbr} SPECIAL FUNCTIONS</span></div>
+        <div class="tool-wrap">
+          <span class="ecm-state-pill state-green" id="vpw-spe-pn">P/N --</span>
+        </div>
+      </div>
+      <div id="vpw-spe-msg" class="actuator-banner banner-ok">Loading special functions from the ${modAbbr}...</div>
+      <div class="actuator-list-wrap" id="vpw-spe-body"></div>
+    </div>
+  `;
+  vpwPinIdx = vpwFob1Idx = vpwFob2Idx = -1;
+  vpwPinOrig = null;
+  vpwFobOrig = { f1: null, f2: null };
+  vpwSpcReadAllDone = false;
+  vpwLoadSpecials();
+  vpwLoadPartNumberBadge();
+}
+
+// P/N badge (same role as CAN's "CAL --"/"P/N --" pill) - reuses the already bus-agnostic
+// /api/ecu/info/plan + /api/ecu/info/item pair (spcFetchEcuInfo) rather than a new endpoint.
+function vpwLoadPartNumberBadge() {
+  const modHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const pnEl = document.getElementById('vpw-spe-pn');
+  spcFetchEcuInfo(modHex).then(ecu => {
+    if (!pnEl || !ecu || !ecu.items) return;
+    const row = ecu.items.find(it => /part/i.test(it.label));
+    // readInfoVpw() renders a non-ASCII/padding byte as '.' (same convention as the VIN read) - a
+    // raw Parts Number read is often short, padded out with those dots to the field's full byte
+    // width (e.g. "68924-07...."); trim that padding so only the real ASCII part number shows,
+    // the same clean-string look CAN's P/N badge has (CAN's comes straight from its database, so
+    // it never carries this padding to begin with).
+    if (row && row.value) pnEl.textContent = 'P/N ' + row.value.replace(/\.+$/, '').trim();
+  }).catch(() => {});
+}
+
+// Guided (pop-up driven) procedures available on a VPW module, by J1850 address. They are step engines
+// in the firmware (src/vpw/handler/vpw_proc.cpp), not catalog special functions, and reuse the same
+// pop-up + /api/proc/* routes as the CAN guided procedures (procStart / procRender below).
+const VPW_PROC_FUNCS = {
+  '0X28': [   // B-ABS
+    { key: 'vpw_abs_bleed_front', proc: 'vpw_abs_bleed_front', name: 'ABS bleed - Front circuit',
+      hint: 'Guided front-circuit ABS bleed: the ABS valves and pump are driven while you hold, then pump, the front brake lever.' },
+    { key: 'vpw_abs_bleed_rear', proc: 'vpw_abs_bleed_rear', name: 'ABS bleed - Rear circuit',
+      hint: 'Guided rear-circuit ABS bleed: the ABS valves and pump are driven while you hold, then pump, the rear brake pedal.' },
+    { key: 'vpw_abs_complete', proc: 'vpw_abs_complete', name: 'ABS: complete installation',
+      desc: 'Completes the ABS service after a bleed or an ABS module replacement: unlocks the ABS module and clears its trouble codes (including C1158).',
+      hint: 'Run after the bleed is finished: unlocks the ABS module and clears its trouble codes (including C1158).' }
+  ]
+};
+function vpwProcFuncs() {
+  const idHex = currentActiveModule ? String(currentActiveModule.idHex || '').toUpperCase() : '';
+  return VPW_PROC_FUNCS[idHex] || [];
+}
+function vpwProcCardsHtml() {
+  return vpwMapCardsHtml() + vpwProcFuncs().map(f => `
+        <div class="actuator-row-card spc-fn" id="vpw-proc-${f.key}">
+          <button type="button" class="spc-head" onclick="vpwCardToggle('vpw-proc-${f.key}')"><span><strong>${spcEsc(f.name)}</strong></span><span class="spc-caret">&#9656;</span></button>
+          <div class="actuator-controls" id="vpw-proc-${f.key}-body" style="display:none">
+            <div class="spc-hint">${spcEsc(f.hint)} Each step appears in a pop-up with on-screen instructions. Keep the bike on a stand, engine off, ignition on.</div>
+            <div class="spc-btns"><button class="btn btn-primary btn-xs" id="proc-start-${f.key}" onclick="procStart('${f.proc}','${f.key}')"><span>Start</span></button></div>
+          </div>
+        </div>`).join('');
+}
+
+// ---- J1850 ECM calibration map: BACKUP / RESTORE (original J1850 procedure) - src/vpw/modules/ecm/vpw_ecm_map.*,
+// Only on the EFI/ECM (0x10). The job runs in a firmware task; the page polls
+// /api/vpw/ecm/map/status and then downloads the 24576-byte file (map image, then zeros).
+function vpwMapCardsHtml() {
+  const idHex = currentActiveModule ? String(currentActiveModule.idHex || '').toUpperCase() : '';
+  if (idHex !== '0X10') return '';
+  return `
+        <div class="actuator-row-card spc-fn" id="vpw-map-backup">
+          <button type="button" class="spc-head" onclick="vpwCardToggle('vpw-map-backup')"><span><strong>Backup ECM map (J1850)</strong></span><span class="spc-caret">&#9656;</span></button>
+          <div class="actuator-controls" id="vpw-map-backup-body" style="display:none">
+            <div class="spc-hint">Reads the ECM calibration with the original J1850 procedure (security access, original kernel loaded into the ECM RAM, then 32 blocks of 256 bytes from 0F8000) and saves the <strong>24576-byte map file</strong> (the map image, 6 or 8 KB, then zeros). Takes about 15 s. Ignition on, engine off, battery charger connected; do not touch anything until it finishes.</div>
+            <div class="spc-btns"><button class="btn btn-primary btn-xs" id="vpw-map-backup-btn" onclick="vpwMapBackupRun()"><span>Read and download</span></button></div>
+            <div id="vpw-map-backup-info"></div>
+            <div class="spc-state" id="vpw-map-backup-status">Not started.</div>
+          </div>
+        </div>
+        <div class="actuator-row-card spc-fn" id="vpw-map-restore">
+          <button type="button" class="spc-head" onclick="vpwCardToggle('vpw-map-restore')"><span><strong>Restore ECM map (J1850)</strong></span><span class="spc-caret">&#9656;</span></button>
+          <div class="actuator-controls" id="vpw-map-restore-body" style="display:none">
+            <div class="spc-hint"><strong>DANGER:</strong> rewrites the ECM calibration (original J1850 procedure: 24 blocks for EcuVersion 9F/AB/B0, otherwise 32). A failure in the middle can leave the ECM <strong>without a valid map</strong> &mdash; then repeat the restore. The file must be for <em>this</em> EcuVersion (checked against the ECM before anything is written). Ignition on, engine off, battery charger connected. Always make a backup first.</div>
+            <div class="spc-fields"><label>Map file (.bin)<input type="file" id="vpw-map-file" accept=".bin,application/octet-stream" onchange="vpwMapRestoreInspect()"></label></div>
+            <div id="vpw-map-restore-info"></div>
+            <div class="spc-fields"><label><input type="checkbox" id="vpw-map-verify"> Verify afterwards by reading the map back</label></div>
+            <div class="spc-btns"><button class="btn btn-danger btn-xs" id="vpw-map-restore-btn" onclick="vpwMapRestoreRun()" disabled><span>Write map to ECM</span></button></div>
+            <div class="spc-state" id="vpw-map-restore-status">No file selected.</div>
+          </div>
+        </div>`;
+}
+
+// Same checks as the firmware (vpwMapCheckImage): type 00 02, start 0F8000, end 0F97FF/0F9FFF, checksum.
+function vpwMapParse(bytes) {
+  const r = { ok: false, err: '' };
+  if (bytes.length < 0x20) { r.err = 'file shorter than the 32-byte map header'; return r; }
+  const u32 = o => ((bytes[o] << 24) | (bytes[o+1] << 16) | (bytes[o+2] << 8) | bytes[o+3]) >>> 0;
+  r.version = bytes[8];
+  r.verHex = r.version.toString(16).toUpperCase().padStart(2, '0');
+  r.start = u32(0x0A); r.end = u32(0x0E); r.span = r.end - r.start + 1;
+  let t = ''; for (let i = 0x12; i < 0x1E; i++) { const c = bytes[i]; if (c >= 0x20 && c < 0x7F) t += String.fromCharCode(c); }
+  r.cal = t.trim();
+  if (bytes[2] !== 0 || bytes[3] !== 2) { r.err = 'header type is not 00 02 (not a J1850 map)'; return r; }
+  if (r.start !== 0xF8000) { r.err = 'map start is not 0F8000'; return r; }
+  if (r.end !== 0xF97FF && r.end !== 0xF9FFF) { r.err = 'map end is neither 0F97FF nor 0F9FFF'; return r; }
+  if (bytes.length < r.span) { r.err = 'file shorter than the map length in its header'; return r; }
+  let sum = 0; for (let i = 2; i < r.span; i++) sum = (sum + bytes[i]) & 0xFFFF;
+  if ((((bytes[0] << 8) | bytes[1]) + sum) & 0xFFFF) { r.err = 'map checksum wrong (file damaged?)'; return r; }
+  r.blocks = (r.version === 0x9F || r.version === 0xAB || r.version === 0xB0) ? 24 : 32;
+  if (r.span > r.blocks * 256) { r.err = 'map is ' + r.span + ' bytes but the original tool writes only ' + r.blocks + ' blocks for EcuVersion ' + r.verHex; return r; }
+  r.ok = true; return r;
+}
+
+async function vpwMapPoll(statusEl) {
+  let last = null;
+  for (let i = 0; i < 300; i++) {
+    try {
+      last = await fetch('/api/vpw/ecm/map/status', { cache: 'no-store' }).then(r => r.json());
+      if (statusEl) statusEl.textContent = last.running ? (last.phase + ' (' + last.pct + '%)') : (last.message || '');
+      if (!last.running) return last;
+    } catch (e) { /* busy - retry */ }
+    await new Promise(r => setTimeout(r, 700));
+  }
+  return last;
+}
+
+async function vpwMapBackupRun() {
+  const st = document.getElementById('vpw-map-backup-status');
+  const info = document.getElementById('vpw-map-backup-info');
+  const btn = document.getElementById('vpw-map-backup-btn');
+  if (!(await hdConfirm('Read the ECM calibration map over J1850 and download it?\n\nTakes about 15 s. Ignition on, engine off, charger connected; do not switch modules until it finishes.', 'Backup ECM map (J1850)'))) return;
+  if (btn) btn.disabled = true;
+  try {
+    if (st) st.textContent = 'Starting...';
+    const resp = await fetch('/api/vpw/ecm/map/backup', { method: 'POST' });
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok || !j.ok) throw new Error(j.error || ('HTTP ' + resp.status));
+    const last = await vpwMapPoll(st);
+    if (!last || last.running) throw new Error('no answer from the firmware');
+    if (info) {
+      const v = (last.ecu_version >= 0) ? last.ecu_version.toString(16).toUpperCase().padStart(2, '0') : '--';
+      info.innerHTML = '<div class="spc-state">EcuVersion ' + v + (last.cal ? ' &mdash; CAL ' + spcEsc(last.cal) : '') +
+        (last.pn ? ' &mdash; P/N ' + spcEsc(last.pn) : '') + '<br>VIN ' + (last.vin ? spcEsc(last.vin) : 'not read') +
+        (last.file ? '<br>Map ' + last.span + ' bytes, checksum ' + (last.image_ok ? 'OK' : '<span class="spc-err">NOT valid</span>') : '') + '</div>';
+    }
+    if (!last.file) throw new Error(last.message || 'backup failed');
+    const fr = await fetch('/api/vpw/ecm/map/file', { cache: 'no-store' });
+    if (!fr.ok) throw new Error('download HTTP ' + fr.status);
+    const blob = await fr.blob();
+    if (blob.size !== 24576) throw new Error('incomplete file (' + blob.size + ' of 24576 bytes)');
+    const cd = fr.headers.get('Content-Disposition') || '';
+    const m = /filename="([^"]+)"/.exec(cd);
+    const u = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = u; a.download = m ? m[1] : ('ecm_j1850_' + Date.now() + '.bin');
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(u);
+    if (st) st.textContent = (last.ok ? 'Saved 24576 bytes. ' : 'Saved the RAW read (image not valid). ') + (last.message || '');
+  } catch (err) {
+    if (st) st.textContent = 'Backup failed: ' + (err && err.message ? err.message : err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+let vpwMapImg = null;
+async function vpwMapRestoreInspect() {
+  const fi = document.getElementById('vpw-map-file');
+  const info = document.getElementById('vpw-map-restore-info');
+  const btn = document.getElementById('vpw-map-restore-btn');
+  const st = document.getElementById('vpw-map-restore-status');
+  vpwMapImg = null; if (btn) btn.disabled = true;
+  if (!fi || !fi.files || !fi.files[0]) { if (info) info.innerHTML = ''; return; }
+  const bytes = new Uint8Array(await fi.files[0].arrayBuffer());
+  const p = vpwMapParse(bytes);
+  if (info) info.innerHTML = '<div class="spc-state">' + spcEsc(fi.files[0].name) + ' &mdash; ' + bytes.length + ' bytes<br>' +
+    (bytes.length >= 0x20 ? 'EcuVersion ' + p.verHex + (p.cal ? ' &mdash; CAL ' + spcEsc(p.cal) : '') + (p.ok ? ', ' + p.span + ' bytes, ' + p.blocks + ' blocks' : '') + '<br>' : '') +
+    (p.ok ? 'Header and checksum OK' : '<span class="spc-err">' + spcEsc(p.err) + '</span>') + '</div>';
+  if (p.ok) {
+    const img = new Uint8Array(8192); img.set(bytes.slice(0, Math.min(bytes.length, 8192)));
+    vpwMapImg = { bytes: img, p };
+    if (btn) btn.disabled = false;
+    if (st) st.textContent = 'Ready.';
+  } else if (st) st.textContent = 'This file cannot be written.';
+}
+
+async function vpwMapRestoreRun() {
+  const st = document.getElementById('vpw-map-restore-status');
+  const btn = document.getElementById('vpw-map-restore-btn');
+  if (!vpwMapImg) return;
+  const { bytes, p } = vpwMapImg;
+  if (!(await hdConfirm('WRITE THIS MAP TO THE ECM?\n\nEcuVersion ' + p.verHex + (p.cal ? ' (' + p.cal + ')' : '') + ', ' + p.blocks + ' blocks.\n\nIf anything fails in the middle the ECM may have no valid map until the restore is repeated. Charger connected, ignition on, engine off. Do you have a backup of the current map?', 'Restore ECM map (J1850)'))) return;
+  if (!(await hdConfirm('Last confirmation: rewrite the ECM calibration now?', 'Restore ECM map (J1850)'))) return;
+  if (btn) btn.disabled = true;
+  try {
+    const fd = new FormData();
+    fd.append('map', new Blob([bytes], { type: 'application/octet-stream' }), 'map.bin');
+    const verify = document.getElementById('vpw-map-verify');
+    if (st) st.textContent = 'Uploading the map to the tester...';
+    const resp = await fetch('/api/vpw/ecm/map/restore' + ((verify && verify.checked) ? '?verify=1' : ''), { method: 'POST', body: fd });
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok || !j.ok) throw new Error(j.error || ('HTTP ' + resp.status));
+    const last = await vpwMapPoll(st);
+    if (st && last && !last.running) st.textContent = (last.ok ? 'DONE. ' : 'FAILED. ') + (last.message || '');
+  } catch (err) {
+    if (st) st.textContent = 'Restore failed: ' + (err && err.message ? err.message : err);
+  } finally {
+    if (btn) btn.disabled = !vpwMapImg;
+  }
+}
+
+function vpwLoadSpecials() {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const modAbbr = currentActiveModule ? (currentActiveModule.acronym || idHex) : 'VPW';
+  fetch(`/api/uds/vpw_specials?id=${encodeURIComponent(idHex)}`, { method: 'GET' })
+    .then(r => r.json())
+    .then(data => {
+      vpwSpeCat = data;
+      const body = document.getElementById('vpw-spe-body');
+      const msg = document.getElementById('vpw-spe-msg');
+      if (!body) return;
+      const procCards = vpwProcCardsHtml();   // guided procedures (e.g. ABS bleed) - independent of the catalog list
+      if (!data || !data.ok || !data.items || data.items.length === 0) {
+        if (procCards) {
+          if (msg) { msg.textContent = `Special functions ready for the ${modAbbr}. Tap a function to open it.`; msg.className = 'actuator-banner banner-ok'; }
+          body.innerHTML = procCards;
+          return;
+        }
+        if (msg) { msg.textContent = 'This module has no special functions.'; msg.className = 'actuator-banner banner-warn'; }
+        body.innerHTML = '';
+        return;
+      }
+      if (msg) { msg.textContent = `Special functions ready for the ${modAbbr}. Tap a function to open it — it reads its current state only then.`; msg.className = 'actuator-banner banner-ok'; }
+
+      // Find the PIN / Key-FOB entries by cmd_pid (robust to catalog renames) and pull them out of
+      // the generic list - they get dedicated cards below, like CAN's BCM boost/fob1/fob2 cards.
+      vpwPinIdx = vpwFob1Idx = vpwFob2Idx = vpwVinIdx = -1;
+      data.items.forEach(it => {
+        if (it.cmd_pid === 0x41) vpwPinIdx = it.idx;
+        else if (it.cmd_pid === 0x70) vpwFob1Idx = it.idx;
+        else if (it.cmd_pid === 0x72) vpwFob2Idx = it.idx;
+        else if (it.cmd_pid === 0x0F) vpwVinIdx = it.idx;   // VIN write (ECM/ABS/SPDO) -> dedicated card
+      });
+      // Exclude by cmd_pid, not just the one idx picked above: some catalogs (TSSM's 9-function
+      // profile) list the same PIN/FOB pid twice under different menu entries (e.g. "PIN read/change"
+      // and a read-only "PIN read" duplicate) - without this, the duplicate showed up as a useless
+      // blind "Run" button (no value field, kind=0) alongside the real dedicated card above.
+      const genericItems = data.items.filter(it => it.cmd_pid !== 0x41 && it.cmd_pid !== 0x70 && it.cmd_pid !== 0x72 && it.cmd_pid !== 0x0F);
+
+      let rawHtml = '';
+      if (vpwPinIdx >= 0) {
+        rawHtml += `
+        <div class="actuator-row-card spc-fn" id="vpw-pin">
+          <button type="button" class="spc-head" onclick="vpwCardToggle('vpw-pin', vpwPinRead)"><span><strong>Anti-theft PIN</strong></span><span class="spc-caret">&#9656;</span></button>
+          <div class="actuator-controls" id="vpw-pin-body" style="display:none">
+            <div class="spc-state" id="vpw-pin-cur">Current (Original): not read</div>
+            <div class="spc-fields"><label>New value<input type="text" class="input-dark" id="vpw-pin-in" placeholder="-----" maxlength="5" inputmode="numeric" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" oninput="vpwPinValueInput(this)"></label></div>
+            <div class="spc-btns">
+              <button type="button" class="btn btn-secondary btn-xs" onclick="vpwPinRead()"><span>Read</span></button>
+              <button type="button" class="btn btn-primary btn-xs" onclick="vpwPinApply()"><span>Apply</span></button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" style="width:100%;margin-top:6px" onclick="vpwPinRestore()"><span>Restore original</span></button>
+          </div>
+        </div>`;
+      }
+      // Two dedicated Key FOB cards (one per FOB). Each: a "Current" readout, a New-serial field,
+      // and Read + Assign buttons. FOB1 -> cmd_pid 0x70 (3C70/3B70), FOB2 -> 0x72 (3C72/3B72);
+      // the backend resolves the exact read/write frames from the matched entry's cmd_pid.
+      if (vpwFob1Idx >= 0) {
+        rawHtml += `
+        <div class="actuator-row-card spc-fn" id="vpw-fob1">
+          <button type="button" class="spc-head" onclick="vpwCardToggle('vpw-fob1', () => vpwFobReadOne(1))"><span><strong>Key FOB 1</strong></span><span class="spc-caret">&#9656;</span></button>
+          <div class="actuator-controls" id="vpw-fob1-body" style="display:none">
+            <div class="spc-state" id="vpw-fob1-cur">Current: not read</div>
+            <div class="spc-fields"><label>New FOB serial<input type="text" class="input-dark" id="vpw-fob1-in" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" maxlength="29" inputmode="latin" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" oninput="fobSerialInput(this)"></label></div>
+            <div class="spc-btns">
+              <button type="button" class="btn btn-secondary btn-xs" onclick="vpwFobReadOne(1)"><span>Read</span></button>
+              <button type="button" class="btn btn-primary btn-xs" onclick="vpwFobAssignOne(1)"><span>Assign</span></button>
+            </div>
+          </div>
+        </div>`;
+      }
+      if (vpwFob2Idx >= 0) {
+        rawHtml += `
+        <div class="actuator-row-card spc-fn" id="vpw-fob2">
+          <button type="button" class="spc-head" onclick="vpwCardToggle('vpw-fob2', () => vpwFobReadOne(2))"><span><strong>Key FOB 2</strong></span><span class="spc-caret">&#9656;</span></button>
+          <div class="actuator-controls" id="vpw-fob2-body" style="display:none">
+            <div class="spc-state" id="vpw-fob2-cur">Current: not read</div>
+            <div class="spc-fields"><label>New FOB serial<input type="text" class="input-dark" id="vpw-fob2-in" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX" maxlength="29" inputmode="latin" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" oninput="fobSerialInput(this)"></label></div>
+            <div class="spc-btns">
+              <button type="button" class="btn btn-secondary btn-xs" onclick="vpwFobReadOne(2)"><span>Read</span></button>
+              <button type="button" class="btn btn-primary btn-xs" onclick="vpwFobAssignOne(2)"><span>Assign</span></button>
+            </div>
+          </div>
+        </div>`;
+      }
+
+      if (vpwVinIdx >= 0) {
+        rawHtml += `
+        <div class="actuator-row-card spc-fn" id="vpw-vin">
+          <button type="button" class="spc-head" onclick="vpwCardToggle('vpw-vin', vpwVinRead)"><span><strong>VIN Write</strong></span><span class="spc-caret">&#9656;</span></button>
+          <div class="actuator-controls" id="vpw-vin-body" style="display:none">
+            <div class="spc-state" id="vpw-vin-cur">Current VIN: not read</div>
+            <div class="spc-fields"><label>New VIN (17 characters)<input type="text" class="input-dark" id="vpw-vin-in" placeholder="17-character VIN" maxlength="17" inputmode="latin" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false"></label></div>
+            <div class="spc-btns">
+              <button type="button" class="btn btn-secondary btn-xs" onclick="vpwVinRead()"><span>Read</span></button>
+              <button type="button" class="btn btn-primary btn-xs" onclick="vpwVinWrite()"><span>Write</span></button>
+            </div>
+            <div class="spc-hint">Writes the 17-character VIN across PIDs 0F/10/11 (mode 0x3B). Used after a module swap.</div>
+          </div>
+        </div>`;
+      }
+
+      const allBar = `
+        <div class="spc-btns" id="vpw-spc-allbar" style="margin:0 0 8px">
+          <button class="btn btn-secondary btn-xs" id="vpw-spc-readall" onclick="vpwReadAllSpecials()"><span>Read all</span></button>
+          <button class="btn btn-secondary btn-xs" id="vpw-spc-saveall" onclick="vpwSaveAllSpecials()" disabled><span>Save all</span></button>
+        </div>`;
+
+      body.innerHTML = allBar + procCards + rawHtml + genericItems.map(it => {
+        const id = 'vpw-spe-' + it.idx;
+        let fields = '';
+        if (it.kind === 2 && it.opts && it.opts.length > 0) {
+          fields = `<div class="spc-fields"><label>New value<select id="${id}-val" class="input-dark">` +
+            it.opts.map(o => `<option value="${o.val}" ${o.val === it.def ? 'selected' : ''}>${spcEsc(o.text)}</option>`).join('') + `</select></label></div>`;
+        } else if (it.kind === 1) {
+          fields = `<div class="spc-fields"><label>New value (${spcEsc(it.unit || '')})<input type="number" id="${id}-val" min="${it.vmin}" max="${it.vmax}" value="${it.def}" class="input-dark"></label></div>`;
+        }
+        const btns = it.kind === 0
+          ? `<div class="spc-btns"><button type="button" class="btn btn-primary btn-xs" onclick="vpwWriteSpecial(${it.idx})"><span>Run</span></button></div>`
+          : `<div class="spc-btns">
+               <button type="button" class="btn btn-secondary btn-xs" onclick="vpwReadSpecial(${it.idx})"><span>Read</span></button>
+               <button type="button" class="btn btn-primary btn-xs" onclick="vpwWriteSpecial(${it.idx})"><span>Write</span></button>
+             </div>`;
+        return `
+        <div class="actuator-row-card spc-fn" id="${id}">
+          <button type="button" class="spc-head" onclick="vpwSpeToggle(${it.idx})">
+            <span><strong>${spcEsc(it.name)}</strong></span>
+            <span class="spc-caret">&#9656;</span>
+          </button>
+          <div class="actuator-controls" id="${id}-body" style="display:none">
+            <div class="spc-state" id="${id}-status">${it.kind === 0 ? '' : 'Current: not read'}</div>
+            ${fields}
+            ${btns}
+          </div>
+        </div>`;
+      }).join('');
+    })
+    .catch(() => {
+      const body = document.getElementById('vpw-spe-body');
+      const msg = document.getElementById('vpw-spe-msg');
+      if (msg) { msg.textContent = 'No ECU Response.'; msg.className = 'actuator-banner banner-error'; }
+      if (body) body.innerHTML = '';
+    });
+}
+
+// Generic collapsible-card toggle shared by the PIN / Key-FOB cards: opens/closes the body and runs
+// `onFirstOpen` (if given) exactly once per card, the same "open reads once" rule as everywhere else.
+function vpwCardToggle(cardId, onFirstOpen) {
+  const card = document.getElementById(cardId);
+  const bodyEl = document.getElementById(cardId + '-body');
+  if (!card || !bodyEl) return;
+  const isHidden = getComputedStyle(bodyEl).display === 'none';
+  bodyEl.style.display = isHidden ? 'block' : 'none';
+  card.classList.toggle('spc-open', isHidden);
+  if (isHidden && !card.dataset.read && onFirstOpen) { card.dataset.read = '1'; onFirstOpen(); }
+}
+
+// Collapsed-by-default, like CAN's ecmSpcToggle: opening a function reads its current value once
+// (nothing to read for a pure kind=0 action), not on every function at page load.
+function vpwSpeToggle(idx) {
+  const card = document.getElementById('vpw-spe-' + idx);
+  const bodyEl = document.getElementById('vpw-spe-' + idx + '-body');
+  if (!card || !bodyEl) return;
+  const isHidden = getComputedStyle(bodyEl).display === 'none';
+  bodyEl.style.display = isHidden ? 'block' : 'none';
+  card.classList.toggle('spc-open', isHidden);
+  const it = vpwSpeCat && vpwSpeCat.items ? vpwSpeCat.items.find(x => x.idx === idx) : null;
+  if (isHidden && !card.dataset.read && it && it.kind !== 0) {
+    card.dataset.read = '1';
+    vpwReadSpecial(idx);
+  }
+}
+
+// Interpret a special function's raw numeric value the same way its own "New value" field already
+// does, instead of dumping the brute number on the Current line: kind 2 (option/select) shows the
+// matching option's text (e.g. "Enable" instead of "4" - the dropdown already knows this mapping,
+// the status line just wasn't using it), kind 1 (numeric) keeps the engineering value + its unit.
+// Works for every module's special functions (ECM/TSSM/SPEEDO/...) since it only looks at the
+// catalog item just fetched for this card, not anything module-specific.
+function vpwSpeFormatValue(idx, value) {
+  const it = vpwSpeCat && vpwSpeCat.items ? vpwSpeCat.items.find(x => x.idx === idx) : null;
+  if (it && it.kind === 2 && it.opts) {
+    const opt = it.opts.find(o => o.val === value);
+    if (opt) return opt.text;
+  }
+  if (it && it.kind === 1 && it.unit) return value + ' ' + it.unit;
+  return String(value);
+}
+
+function vpwReadSpecial(idx) {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const statusEl = document.getElementById('vpw-spe-' + idx + '-status');
+  if (statusEl) statusEl.textContent = 'Reading...';
+  return fetch(`/api/uds/vpw_special_read?id=${encodeURIComponent(idHex)}&spe=${idx}`, { method: 'POST' })
+    .then(r => r.json())
+    .then(data => {
+      const valEl = document.getElementById('vpw-spe-' + idx + '-val');
+      if (valEl && data && data.ok) valEl.value = data.value;
+      if (statusEl) statusEl.textContent = (data && data.ok) ? ('Current: ' + vpwSpeFormatValue(idx, data.value)) : ((data && data.message) || 'Read failed');
+    })
+    .catch(() => { if (statusEl) statusEl.textContent = 'No ECU Response'; });
+}
+
+function vpwWriteSpecial(idx) {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const valEl = document.getElementById('vpw-spe-' + idx + '-val');
+  const value = valEl ? (parseInt(valEl.value, 10) || 0) : 0;
+  const statusEl = document.getElementById('vpw-spe-' + idx + '-status');
+  if (statusEl) statusEl.textContent = 'Writing...';
+  const body = `id=${encodeURIComponent(idHex)}&spe=${idx}&value=${value}`;
+  return fetch('/api/uds/vpw_special_write', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body })
+    .then(r => r.json())
+    .then(data => { if (statusEl) statusEl.textContent = (data && data.message) || (data && data.ok ? 'Write OK' : 'Write failed'); })
+    .catch(() => { if (statusEl) statusEl.textContent = 'No ECU Response'; });
+}
+
+// ---- Anti-theft PIN (TSSM cmd_pid 0x41, 5 decimal digits 0-9) - VpwHandler::readSpecialTextVpw/
+// writeSpecialTextVpw via /api/uds/vpw_special_text_read|write. Same UX as CAN BCM's PIN card, but
+// VPW allows digit 0 (the CAN BCM restriction to 1-9 is BCM-specific, not a VPW protocol rule). ----
+function vpwPinValueInput(el) {
+  let v = el.value.replace(/[^0-9]/g, '');
+  if (v.length > 5) v = v.slice(0, 5);
+  el.value = v;
+}
+
+function vpwPinRead() {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const statusEl = document.getElementById('vpw-pin-cur');
+  const inEl = document.getElementById('vpw-pin-in');
+  if (vpwPinIdx < 0) return Promise.resolve();
+  if (statusEl) statusEl.textContent = 'Current (Original): reading...';
+  return fetch(`/api/uds/vpw_special_text_read?id=${encodeURIComponent(idHex)}&spe=${vpwPinIdx}`, { method: 'POST' })
+    .then(r => r.json())
+    .then(data => {
+      if (data && data.ok) {
+        if (vpwPinOrig === null) vpwPinOrig = data.value || '';
+        if (statusEl) statusEl.textContent = 'Current (Original): ' + (data.value || '--');
+        if (inEl) inEl.value = data.value || '';
+      } else {
+        if (statusEl) statusEl.innerHTML = `Current (Original): <span class="spc-err">${spcEsc((data && data.message) || 'read failed')}</span>`;
+      }
+    })
+    .catch(() => { if (statusEl) statusEl.innerHTML = 'Current (Original): <span class="spc-err">No ECU Response</span>'; });
+}
+
+async function vpwPinApply() {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const inEl = document.getElementById('vpw-pin-in');
+  const digits = inEl ? inEl.value.trim() : '';
+  if (!/^[0-9]{5}$/.test(digits)) { vpwSpcMsg('PIN must be exactly 5 digits (0-9).', false); return; }
+  const oldPin = vpwPinOrig !== null ? vpwPinOrig : '(not read yet)';
+  if (!(await hdConfirm(`Anti-theft PIN ${oldPin} Change to ${digits}?`, 'Change PIN'))) return;
+  hdWait('Writing the new PIN...', 'Please wait');
+  let data;
+  try {
+    const resp = await fetch('/api/uds/vpw_special_text_write', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: `id=${encodeURIComponent(idHex)}&spe=${vpwPinIdx}&value=${encodeURIComponent(digits)}` });
+    data = await resp.json();
+  } catch (e) { data = null; }
+  hdWaitClose();
+  if (!data) { vpwSpcMsg('No ECU Response', false); await hdAlert('No response from the ESP32', false); return; }
+  vpwSpcMsg(data.message || (data.ok ? 'PIN changed' : 'PIN change failed'), data.ok);
+  await hdAlert(data.ok ? `Anti-theft PIN was changed to ${digits}` : (data.message || 'PIN change failed'), data.ok);
+  if (data.ok) vpwPinOrig = digits;
+  vpwPinRead();
+}
+
+function vpwPinRestore() {
+  const inEl = document.getElementById('vpw-pin-in');
+  if (inEl) inEl.value = vpwPinOrig || '';
+  vpwSpcMsg(vpwPinOrig === null ? 'Read the current PIN first.' : 'Restored original PIN into the field.', vpwPinOrig !== null);
+}
+
+// ---- VIN Write (ECM/ABS/SPDO cmd_pid 0x0F; 17-char ASCII across PIDs 0F/10/11, read 0x3C / write
+// 0x3B - handled server-side by readSpecialTextVpw/writeSpecialTextVpw's VIN branch). ----
+function vpwVinRead() {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const statusEl = document.getElementById('vpw-vin-cur');
+  const inEl = document.getElementById('vpw-vin-in');
+  if (vpwVinIdx < 0) return Promise.resolve();
+  if (statusEl) statusEl.textContent = 'Current VIN: reading...';
+  return fetch(`/api/uds/vpw_special_text_read?id=${encodeURIComponent(idHex)}&spe=${vpwVinIdx}`, { method: 'POST' })
+    .then(r => r.json())
+    .then(data => {
+      if (data && data.ok) {
+        if (statusEl) statusEl.textContent = 'Current VIN: ' + (data.value || '--');
+        if (inEl && data.value) inEl.value = data.value;
+      } else {
+        if (statusEl) statusEl.innerHTML = `Current VIN: <span class="spc-err">${spcEsc((data && data.message) || 'read failed')}</span>`;
+      }
+    })
+    .catch(() => { if (statusEl) statusEl.innerHTML = 'Current VIN: <span class="spc-err">No ECU Response</span>'; });
+}
+
+async function vpwVinWrite() {
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const inEl = document.getElementById('vpw-vin-in');
+  const vin = inEl ? inEl.value.trim().toUpperCase() : '';
+  if (vin.length !== 17) { vpwSpcMsg('VIN must be exactly 17 characters.', false); return; }
+  if (!(await hdConfirm(`Write VIN "${vin}" to this module?`, 'Write VIN'))) return;
+  hdWait('Writing the new VIN...', 'Please wait');
+  let data;
+  try {
+    const resp = await fetch('/api/uds/vpw_special_text_write', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: `id=${encodeURIComponent(idHex)}&spe=${vpwVinIdx}&value=${encodeURIComponent(vin)}` });
+    data = await resp.json();
+  } catch (e) { data = null; }
+  hdWaitClose();
+  if (!data) { vpwSpcMsg('No ECU Response', false); await hdAlert('No response from the ESP32', false); return; }
+  vpwSpcMsg(data.message || (data.ok ? 'VIN written' : 'VIN write failed'), data.ok);
+  await hdAlert(data.ok ? `VIN written: ${vin}` : (data.message || 'VIN write failed'), data.ok);
+  vpwVinRead();
+}
+
+// ---- Key FOB 1 / Key FOB 2 (TSSM cmd_pid 0x70 FOB1, 0x72 FOB2). Each a 12-byte serial read via
+// 3C70/3C71 (FOB1) or 3C72/3C73 (FOB2) and written via 3B70/3B71 or 3B72/3B73. The Read button just
+// reads the current serial; the Assign button runs the full bus flow server-side: 0x20 init ->
+// 0x27 seed/key unlock -> read current -> write both halves. The read-back/verify (step 7) is the
+// re-read below. ----
+function vpwFobIdxFor(n) { return n === 2 ? vpwFob2Idx : vpwFob1Idx; }
+
+function vpwFobSetCurrent(n, html) {
+  const el = document.getElementById(`vpw-fob${n}-cur`);
+  if (el) el.innerHTML = html;
+}
+
+// Read one FOB's current serial. Shows "reading..." while in progress, then the serial (or a
+// "not assigned" / "read failed" note). Returns the 24-hex string (upper-case) on success, else null.
+async function vpwFobReadOne(n) {
+  const idx = vpwFobIdxFor(n);
+  if (idx < 0) return null;
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x40';
+  vpwFobSetCurrent(n, 'Current: <em>reading…</em>');
+  let d;
+  try {
+    const r = await fetch(`/api/uds/vpw_special_text_read?id=${encodeURIComponent(idHex)}&spe=${idx}`, { method: 'POST' });
+    d = await r.json();
+  } catch (e) { d = { ok: false }; }
+  if (d.ok && d.value) {
+    const raw = String(d.value).replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
+    vpwFobSetCurrent(n, 'Current: <strong>' + spcEsc(fobBlocks(raw)) + '</strong>');
+    const inp = document.getElementById(`vpw-fob${n}-in`);
+    if (inp && !inp.value) inp.value = fobBlocks(raw);   // pre-fill the New field only if empty
+    return raw;
+  }
+  vpwFobSetCurrent(n, d.ok ? 'Current: <strong>not assigned</strong>' : 'Current: <strong>read failed</strong>');
+  return null;
+}
+
+// Read both FOBs - used when the page's "Read all" runs (per-card Read uses vpwFobReadOne directly).
+function vpwFobReadAll() {
+  const p = [];
+  if (vpwFob1Idx >= 0) p.push(vpwFobReadOne(1));
+  if (vpwFob2Idx >= 0) p.push(vpwFobReadOne(2));
+  return Promise.all(p);
+}
+
+// Assign a new serial to FOB n. Server runs: 0x20 init -> 0x27 seed/key unlock -> read current ->
+// 3B70/3B71 (FOB1) or 3B72/3B73 (FOB2) write. Then we read back and flag "serial correct".
+async function vpwFobAssignOne(n) {
+  const idx = vpwFobIdxFor(n);
+  if (idx < 0) return;
+  const idHex = currentActiveModule ? currentActiveModule.idHex : '0x40';
+  const inp = document.getElementById(`vpw-fob${n}-in`);
+  const raw = (inp ? inp.value : '').replace(/[^0-9A-Fa-f]/g, '');
+  if (!/^[0-9A-Fa-f]{24}$/.test(raw)) { vpwSpcMsg('FOB serial: enter 6 groups of 4 hex (12 bytes), as printed on the FOB', false); return; }
+  const newSerial = fobBlocks(raw.toUpperCase());
+  if (!(await hdConfirm(`Assign Key FOB ${n} with serial\n${newSerial}\n\nThe TSSM will be unlocked (seed/key) and the new serial written.`, `Assign key FOB ${n}`))) return;
+  await fobPlacePrompt(`FOB ${n}`);
+  // Keep a popup on screen continuously from here to the result: the "Please wait" window stays up
+  // through BOTH the write and the read-back/verify, and is only swapped for the result popup in the
+  // same tick (hdWaitClose + hdAlert with no await between them), so nothing disappears/reappears.
+  hdWait(`Programming FOB ${n}… (init → unlock → write)`, 'Please wait');
+  let data;
+  try {
+    const resp = await fetch('/api/uds/vpw_special_text_write', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: `id=${encodeURIComponent(idHex)}&spe=${idx}&value=${raw.toUpperCase()}` });
+    data = await resp.json();
+  } catch (e) { data = null; }
+  if (!data) { hdWaitClose(); vpwSpcMsg('No ECU Response', false); await hdAlert('No response from the ESP32', false); return; }
+  if (!data.ok) {
+    hdWaitClose();
+    vpwSpcMsg(data.message || `FOB ${n} assignment failed`, false);
+    await hdAlert(data.message || `FOB ${n} assignment failed`, false);
+    vpwFobReadOne(n);
+    return;
+  }
+  // Step 7: read back and verify - the wait popup stays up (it covers the page, so the "Current:
+  // reading…" line behind it is never exposed as a gap between popups).
+  hdWait(`Verifying FOB ${n}… (reading back)`, 'Please wait');
+  const back = await vpwFobReadOne(n);
+  const ok = back === raw.toUpperCase();
+  if (ok) vpwFobSetCurrent(n, 'Current: <strong>' + spcEsc(newSerial) + '</strong> — serial correct');
+  hdWaitClose();   // swap wait -> result in one tick (no async between), so the flow is seamless
+  vpwSpcMsg(ok ? `FOB ${n} assigned — serial correct` : `FOB ${n} written, but read-back differs`, ok);
+  await hdAlert(ok ? `Key FOB ${n} assigned.\nRead-back: serial correct.` : `Key FOB ${n} written, but the read-back serial doesn't match — verify the FOB.`, ok);
+}
+
+// ---- Read all / Save all (same shape as CAN's spcReadAll/spcSaveAll; reuses their generic text-
+// dump helpers - spcPadLabel/spcEmitKV/spcCardValues/spcAsciiSafe/spcStamp/spcDownloadText - which
+// are not CAN-specific, just scoped here to #vpw-spe-body instead of #ecmspc-list). ----
+async function vpwReadAllSpecials() {
+  const body = document.getElementById('vpw-spe-body');
+  if (!body) return;
+  const readBtn = document.getElementById('vpw-spc-readall'), saveBtn = document.getElementById('vpw-spc-saveall');
+  vpwSpcReadAllDone = false;
+  if (saveBtn) saveBtn.disabled = true;
+  if (readBtn) readBtn.disabled = true;
+  body.querySelectorAll('.spc-fn').forEach(card => {
+    const b = card.querySelector('.actuator-controls');
+    if (b) b.style.display = 'block';
+    card.classList.add('spc-open');
+    card.dataset.read = '1';
+  });
+  // Progress counter, same "(N/total)" convention as CAN's own ecmSpcReadAll - total counts every
+  // step this function will actually perform (the PIN card, the FOB card if present, and each
+  // generic readable item), so the count matches what the operator sees happening card by card.
+  const readableItems = (vpwSpeCat && vpwSpeCat.items) ? vpwSpeCat.items.filter(it =>
+    it.idx !== vpwPinIdx && it.idx !== vpwFob1Idx && it.idx !== vpwFob2Idx && it.idx !== vpwVinIdx && (it.kind === 1 || it.kind === 2)) : [];
+  const total = (vpwPinIdx >= 0 ? 1 : 0) + ((vpwFob1Idx >= 0 || vpwFob2Idx >= 0) ? 1 : 0) + (vpwVinIdx >= 0 ? 1 : 0) + readableItems.length;
+  let done = 0;
+  if (vpwPinIdx >= 0) { vpwSpcMsg(`Reading current values... (${++done}/${total}) Anti-theft PIN`, true); await vpwPinRead(); }
+  if (vpwFob1Idx >= 0 || vpwFob2Idx >= 0) { vpwSpcMsg(`Reading current values... (${++done}/${total}) Key FOB assignment`, true); await vpwFobReadAll(); }
+  if (vpwVinIdx >= 0) { vpwSpcMsg(`Reading current values... (${++done}/${total}) VIN`, true); await vpwVinRead(); }
+  // Sequential, not Promise.all: VPW is a single half-duplex bus with no request/response sequence
+  // IDs, so firing every read at once let the ESP32's TCP backlog and the bus's blocking exchange()
+  // interleave unpredictably - some items (reported: Radio region code, but not only that one) came
+  // back stale, wrong, or simply failed to read. One at a time round-trips cleanly every time.
+  for (const it of readableItems) {
+    vpwSpcMsg(`Reading current values... (${++done}/${total}) ${it.name || ''}`, true);
+    await vpwReadSpecial(it.idx);
+  }
+  vpwSpcReadAllDone = true;
+  if (readBtn) readBtn.disabled = false;
+  if (saveBtn) saveBtn.disabled = false;
+  vpwSpcMsg('All current values read. You can now Save all to a text file.', true);
+}
+
+async function vpwSaveAllSpecials() {
+  if (!vpwSpcReadAllDone) { vpwSpcMsg('Read all values first (press Read all).', false); return; }
+  const modHex = currentActiveModule ? currentActiveModule.idHex : '0x10';
+  const modAbbr = currentActiveModule ? (currentActiveModule.acronym || modHex) : 'VPW';
+  const saveBtn = document.getElementById('vpw-spc-saveall'), lbl = saveBtn && saveBtn.querySelector('span');
+  if (saveBtn) saveBtn.disabled = true;
+  if (lbl) lbl.textContent = 'Saving...';
+  const ecu = await spcFetchEcuInfo(modHex);
+
+  const lines = [];
+  lines.push('HD diagnostic tool - ' + modAbbr + ' special functions');
+  lines.push('Module       : ' + modAbbr + ' (' + modHex + ')');
+  lines.push('Saved        : ' + new Date().toLocaleString());
+  lines.push('');
+  lines.push('== ECU identification ==');
+  if (ecu && ecu.items && ecu.items.length) ecu.items.forEach(it => lines.push(spcPadLabel(it.label) + spcAsciiSafe(it.value)));
+  else lines.push('(ECU identification not available)');
+  lines.push('');
+  lines.push('== Special functions - current values ==');
+  document.querySelectorAll('#vpw-spe-body .spc-fn').forEach(card => {
+    const head = card.querySelector('.spc-head strong');
+    const title = head ? head.textContent.trim() : '(function)';
+    const id = card.id || '';
+    // The Key FOB assignment cards are programming tools - their "current" just repeats Key FOB
+    // status, so don't dump the serials again (consolidate under "Key FOB status" only).
+    if (id === 'vpw-fob1' || id === 'vpw-fob2') { lines.push(spcPadLabel(title) + '(programming tool)'); return; }
+    if (id.indexOf('vpw-proc-') === 0) { lines.push(spcPadLabel(title) + '(guided procedure)'); return; }
+    spcEmitKV(lines, title, spcCardValues(card));
+  });
+  const text = lines.join('\r\n') + '\r\n';
+  const fname = 'hd-' + modAbbr.toLowerCase() + '-special-' + spcStamp() + '.txt';
+  spcDownloadText(fname, text);
+  if (saveBtn) saveBtn.disabled = false;
+  if (lbl) lbl.textContent = 'Save all';
+  vpwSpcMsg('Saved ' + fname, true);
+}
+
 function renderModuleInputsView() {
   const container = document.getElementById('op-content-container');
   if (!container) return;
+  if (currentBus === 'vpw') { vpwRenderInputsView(container); return; }
 
   const modHex = currentActiveModule ? currentActiveModule.idHex : '0x7E0';
   const modAbbr = currentActiveModule ? currentActiveModule.acronym : 'ECM';
@@ -2110,6 +3313,7 @@ function startEcmLiveStream0200() {
 }
 
 function stopEcmLiveStream0200() {
+  vpwStopInputsStream();      // no-op on the CAN bus; stops the VPW inputs poll when leaving that screen
   ecmStreamActive = false;
   updateReadNowEnabled();     // paused -> Read Now enabled
   ecmStartSeq++;   // cancel any delayed start
@@ -2686,7 +3890,7 @@ function cleanupModuleOutputs(manualReset) {
 // WebSocket Receiver for Real-Time UDS Telemetry (DID 0x0200 & SID 0x2F)
 // ----------------------------------------------------------------------------
 function initTelemetryWebSocket() {
-  if (!window.WebSocket) return;
+  if (!window.WebSocket || elmModeActive) return;   // no WebSocket in ELM327 mode (the firmware refuses /ws)
   if (telemetryWs && (telemetryWs.readyState === WebSocket.OPEN || telemetryWs.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -2697,6 +3901,7 @@ function initTelemetryWebSocket() {
     telemetryWs = new WebSocket(wsUrl);
 
     telemetryWs.onopen = () => {
+      lastWsStatusMs = 0;   // new socket: status-over-WS must prove itself again
       if (ecmStreamActive && currentActiveOperation === 'inputs') {
         const modKey = getActiveInputsModuleKey();
         if (isInputsKey(modKey)) {
@@ -2722,6 +3927,12 @@ function initTelemetryWebSocket() {
         const normalizedDid = String(msg.did || '').replace(/^0x/i, '').toUpperCase();
         const normalizedMod = String(msg.module || '').toLowerCase();
 
+        if (msg.type === 'status') {
+          lastWsStatusMs = Date.now();
+          noteDeviceContact();
+          if (!(isDiagOperationRunning || isReadingEcuInfo || ecmStreamActive)) applyStatusTelemetry(msg);
+          return;
+        }
         if (msg.type === 'live_data' && normalizedDid === '0200' && msg.data) {
           if (msg.gen_layout !== undefined) {
             const genErr = document.getElementById('gen-inputs-error-banner');
@@ -2782,6 +3993,7 @@ function initTelemetryWebSocket() {
 function renderModuleOutputsView() {
   const container = document.getElementById('op-content-container');
   if (!container) return;
+  if (currentBus === 'vpw') { vpwRenderOutputsView(container); return; }
 
   clearAllActuatorTimers();
 
@@ -2989,6 +4201,7 @@ function ecmOutExit(manual) {
 function renderSpecialFunctionsView() {
   const container = document.getElementById('op-content-container');
   if (!container) return;
+  if (currentBus === 'vpw') { vpwRenderSpecialView(container); return; }
   if (isBcmActiveModule()) { ecmSpc.base = '/api/bcm/special'; renderEcmSpecialView(); return; }
   if (isAbsActiveModule()) { ecmSpc.base = '/api/abs/special'; renderEcmSpecialView(); return; }
   if (isSpdoActiveModule()) { ecmSpc.base = '/api/spdo/special'; renderEcmSpecialView(); return; }
@@ -3019,6 +4232,16 @@ function spcEsc(s) {
 
 function spcMsg(text, ok) {
   const msgElement = document.getElementById('ecmspc-msg');
+  if (msgElement) { msgElement.textContent = text || ''; msgElement.className = 'actuator-banner ' + (ok === false ? 'banner-error' : 'banner-ok'); }
+}
+
+// VPW's own status-banner writer: #ecmspc-msg (spcMsg's target) only exists in the CAN special-
+// functions view's DOM, not VPW's (vpwRenderSpecialView uses #vpw-spe-msg) - every VPW call site
+// that used to call spcMsg() was silently writing to a nonexistent element, so none of the PIN/FOB
+// results, Read-all progress counter, Save-all confirmation, or inline error text was ever actually
+// visible on the VPW Special Functions page. This mirrors spcMsg() exactly, just against the right id.
+function vpwSpcMsg(text, ok) {
+  const msgElement = document.getElementById('vpw-spe-msg');
   if (msgElement) { msgElement.textContent = text || ''; msgElement.className = 'actuator-banner ' + (ok === false ? 'banner-error' : 'banner-ok'); }
 }
 
@@ -3264,6 +4487,27 @@ function ecmSpcBuild() {
             <button class="btn btn-primary btn-xs" onclick="vinCardWrite('ecm-vin')"><span>Write</span></button>
           </div>
           <div class="spc-hint">Used after an ECM swap to restore the original VIN.</div>
+        </div>
+      </div>
+      <div class="actuator-row-card spc-fn" id="spc-ecm-backup">
+        <button type="button" class="spc-head" onclick="ecmSpcToggle('ecm-backup',0)"><span><strong>Backup ECM map (read calibration)</strong></span><span class="spc-caret">&#9656;</span></button>
+        <div class="actuator-controls" id="spc-ecm-backup-body" style="display:none">
+          <div class="spc-hint">Reads the ECM calibration with the original CAN procedure (flash program downloaded into the ECM RAM, then the 256 flash pages 7F:00&ndash;FF) and saves the <strong>24576-byte map file</strong> (flash 7F:4000&ndash;9FFF, same as an original tool backup). Takes about 40 s &mdash; keep the ignition on, engine off, battery charger connected, and do not touch anything until it finishes. The ECM restarts by itself at the end.</div>
+          <div class="spc-fields"><label>Description (optional, saved as ASCII label at the end of the file)<input type="text" class="input-dark" id="ecm-backup-desc" placeholder="e.g. STOCK map 16T1030001" maxlength="200" autocomplete="off" spellcheck="false"></label></div>
+          <div class="spc-btns"><button class="btn btn-primary btn-xs" id="ecm-backup-btn" onclick="ecmMapBackupRun()"><span>Download backup</span></button></div>
+          <div id="ecm-backup-info"></div>
+          <div class="spc-state" id="ecm-backup-status">Not started.</div>
+        </div>
+      </div>
+      <div class="actuator-row-card spc-fn" id="spc-ecm-restore">
+        <button type="button" class="spc-head" onclick="ecmSpcToggle('ecm-restore',0)"><span><strong>Restore ECM map (write calibration)</strong></span><span class="spc-caret">&#9656;</span></button>
+        <div class="actuator-controls" id="spc-ecm-restore-body" style="display:none">
+          <div class="spc-hint"><strong>DANGER:</strong> erases and rewrites the ECM calibration (original procedure). A failure in the middle leaves the ECM <strong>without a map</strong> &mdash; then simply repeat the restore. Only use a map that belongs to <em>this</em> ECM version (checked). Ignition on, engine off, battery charger connected. Always keep a backup first.</div>
+          <div class="spc-fields"><label>Map file (.bin)<input type="file" id="ecm-restore-file" accept=".bin,application/octet-stream" onchange="ecmMapRestoreInspect()"></label></div>
+          <div id="ecm-restore-info"></div>
+          <div class="spc-fields"><label><input type="checkbox" id="ecm-restore-prelude" checked> Run the &ldquo;flash preparation&rdquo; steps first (recommended)</label></div>
+          <div class="spc-btns"><button class="btn btn-danger btn-xs" id="ecm-restore-btn" onclick="ecmMapRestoreRun()" disabled><span>Restore map to ECM</span></button></div>
+          <div class="spc-state" id="ecm-restore-status">No file selected.</div>
         </div>
       </div>`;
   }
@@ -3861,6 +5105,301 @@ async function ecmClearAdaptRun() {
   ecmSpcPost('relearn', '').then(result => { if (!result) return; ecmSpcReport(result); });
 }
 
+// ECM calibration-map backup: GET /api/ecm/special/backup streams the raw .bin (read live off the ECM over
+// UDS). We fetch it as a blob so we know when it finished and its size, save it client-side, then read the
+// outcome from .../backup/status (the single-threaded server answers that only after the stream completes).
+async function ecmMapBackupRun() {
+  const statusEl = document.getElementById('ecm-backup-status');
+  const btn = document.getElementById('ecm-backup-btn');
+  if (!(await hdConfirm('Read the ECM calibration map and download it as a .bin backup?\n\nTakes about 40 s. Keep the ignition on, engine off, charger connected, and do not switch modules until it finishes.', 'Backup ECM map'))) return;
+  if (btn) btn.disabled = true;
+  const infoEl = document.getElementById('ecm-backup-info');
+  try {
+    // 1) Read the VIN and take the Calibration ID (already in the catalog), then decode them client-side.
+    if (statusEl) statusEl.textContent = 'Reading VIN + Calibration ID...';
+    let vin = '';
+    try { const vr = await ecmSpcPost('vin/read', ''); if (vr && vr.ok && vr.vin) vin = String(vr.vin).trim().toUpperCase(); } catch (e) {}
+    const cal = (ecmSpc.cat && ecmSpc.cat.cal) ? String(ecmSpc.cat.cal).trim() : '';
+    const vinInfo = hdDecodeVin(vin);
+    const calInfo = hdDecodeCal(cal);
+    const layout = vin ? hdMapLayoutFromVin(vin) : null;   // EXACT original app logic (setVin), not a heuristic
+
+    // 2) Show the decoded identity in the card.
+    if (infoEl) {
+      let h = '<div class="spc-state">';
+      if (cal) h += 'CAL ' + spcEsc(cal) + (calInfo.year ? ' &mdash; ' + calInfo.year + ' ' + spcEsc(calInfo.platform) : '') + '<br>';
+      h += 'VIN ' + (vin ? spcEsc(vin) + (vinInfo.year ? ' &mdash; ' + vinInfo.year + ' ' + spcEsc(vinInfo.make) : '') : '<span class="spc-err">not read</span>') + '<br>';
+      if (layout) h += 'Map layout: <strong>' + spcEsc(layout.name) + '</strong> (v' + layout.version + ', VIN decode)' +
+                       (layout.A ? ' &mdash; A' + hdFmtDescr(layout.A) + ' B' + hdFmtDescr(layout.B) : ' &mdash; addresses not in local table');
+      else h += 'Map layout: VIN not available';
+      h += '</div>';
+      infoEl.innerHTML = h;
+    }
+
+    // 3) Compose the ASCII identity written into the file's label block (block 95), original-style.
+    const userDesc = (document.getElementById('ecm-backup-desc') || {}).value || '';
+    const parts = [];
+    if (userDesc.trim()) parts.push(userDesc.trim());
+    if (cal) parts.push('CAL:' + cal);
+    if (vin) parts.push('VIN:' + vin);
+    if (layout) parts.push('LAYOUT:' + layout.name + '(v' + layout.version + ')');
+    parts.push('HD-ESP32 ' + new Date().toISOString().slice(0,19) + 'Z');
+    const fileDesc = parts.join(' | ').slice(0, 200);   // keep the GET URI and block-95 room comfortable
+
+    if (statusEl) statusEl.textContent = 'Starting: session, security, flash program download (~10 s), then reading 256 pages (~30 s). Do not touch the bus.';
+    const resp = await fetch('/api/ecm/special/backup?desc=' + encodeURIComponent(fileDesc), { cache: 'no-store' });
+    if (!resp.ok) {
+      let extra = '';
+      try { const j = await resp.json(); if (j && j.error) extra = ' - ' + j.error; } catch (e) {}
+      throw new Error('HTTP ' + resp.status + (resp.status === 409 ? ' (a map job is already running)' : '') + extra);
+    }
+    const blob = await resp.blob();
+    if (blob.size !== 24576) throw new Error('incomplete file (' + blob.size + ' of 24576 bytes) - see the status line / Serial log');
+    const u = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const fnTag = (cal || (vin ? vin.slice(-6) : '') || 'ecm');
+    a.href = u; a.download = 'ecm_map_' + fnTag + '_' + Date.now() + '.bin';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(u);
+    // The ECM now restarts; the firmware writes DID F1E8 back afterwards (~30 s). Follow it.
+    await ecmMapPoll(statusEl, 'Saved 24576 bytes. ');
+  } catch (err) {
+    if (statusEl) statusEl.textContent = 'Backup failed: ' + (err && err.message ? err.message : err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// Polls /api/ecm/special/map/status until the job (backup / restore, incl. the final F1E8 write-back) is done.
+async function ecmMapPoll(statusEl, prefix) {
+  let last = null;
+  for (let i = 0; i < 400; i++) {
+    try {
+      last = await fetch('/api/ecm/special/map/status', { cache: 'no-store' }).then(r => r.json());
+      if (statusEl) statusEl.textContent = (prefix || '') + (last.running ? (last.phase + ' ' + last.pct + '%') : '') + (last.message ? ' ' + last.message : '');
+      if (!last.running) return last;
+    } catch (e) { /* the page may be busy - retry */ }
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  return last;
+}
+
+// ---- ECM map RESTORE (original procedure). The browser checks the file exactly like the firmware does (header type,
+// start/span, checksum), shows what it is, then uploads only the `span` bytes the ECM stores. ----
+let ecmRestoreImg = null;
+function ecmMapParse(bytes) {
+  const r = { ok:false, err:'' };
+  if (bytes.length < 0x18) { r.err = 'file shorter than the 24-byte header'; return r; }
+  const u32 = o => ((bytes[o] << 24) | (bytes[o+1] << 16) | (bytes[o+2] << 8) | bytes[o+3]) >>> 0;
+  r.type = (bytes[2] << 8) | bytes[3];
+  r.start = u32(4); r.end = u32(8);
+  r.span = r.end - r.start + 1;
+  r.version = (bytes[0x10] << 8) | bytes[0x11];
+  let t = ''; for (let i = 0x14; i < 0x30 && i < bytes.length; i++) { const c = bytes[i]; if (c >= 0x20 && c < 0x7F) t += String.fromCharCode(c); else if (t) break; }
+  r.cal = t.trim();
+  if (r.type !== 2) { r.err = 'header type is not 0x0002'; return r; }
+  if (r.start === 0x7F4000) { if (r.span !== 0x2800 && r.span !== 0x4000) { r.err = 'unsupported S12X span 0x' + r.span.toString(16); return r; } }
+  else if (r.start === 0xF8000) { if (r.span < 0x100 || r.span > 0x4000) { r.err = 'unsupported old-CAN span 0x' + r.span.toString(16); return r; } }
+  else { r.err = 'unknown map start 0x' + r.start.toString(16); return r; }
+  if (bytes.length < r.span) { r.err = 'file shorter than the span in its header'; return r; }
+  let sum = 0; for (let i = 2; i < r.span; i++) sum = (sum + bytes[i]) & 0xFFFF;
+  const stored = (bytes[0] << 8) | bytes[1];
+  if (((stored + sum) & 0xFFFF) !== 0) { r.err = 'header checksum wrong (file damaged?)'; return r; }
+  r.ok = true; return r;
+}
+async function ecmMapRestoreInspect() {
+  const fi = document.getElementById('ecm-restore-file');
+  const info = document.getElementById('ecm-restore-info');
+  const btn = document.getElementById('ecm-restore-btn');
+  const st = document.getElementById('ecm-restore-status');
+  ecmRestoreImg = null; if (btn) btn.disabled = true;
+  if (!fi || !fi.files || !fi.files[0]) { if (info) info.innerHTML = ''; return; }
+  const bytes = new Uint8Array(await fi.files[0].arrayBuffer());
+  const p = ecmMapParse(bytes);
+  if (info) info.innerHTML = '<div class="spc-state">' + spcEsc(fi.files[0].name) + ' &mdash; ' + bytes.length + ' bytes<br>' +
+    (p.type !== undefined ? 'ECU version ' + p.version + (p.cal ? ' &mdash; ' + spcEsc(p.cal) : '') + ', span 0x' + p.span.toString(16).toUpperCase() + '<br>' : '') +
+    (p.ok ? '<span>Header and checksum OK</span>' : '<span class="spc-err">' + spcEsc(p.err) + '</span>') + '</div>';
+  if (p.ok) { ecmRestoreImg = { bytes: bytes.slice(0, p.span), p }; if (btn) btn.disabled = false; if (st) st.textContent = 'Ready.'; }
+  else if (st) st.textContent = 'This file cannot be restored.';
+}
+async function ecmMapRestoreRun() {
+  const st = document.getElementById('ecm-restore-status');
+  const btn = document.getElementById('ecm-restore-btn');
+  if (!ecmRestoreImg) return;
+  const { bytes, p } = ecmRestoreImg;
+  if (!(await hdConfirm('WRITE THIS MAP TO THE ECM?\n\nECU version ' + p.version + (p.cal ? ' (' + p.cal + ')' : '') + ', ' + bytes.length + ' bytes.\n\nThe current calibration is ERASED first. If anything fails the ECM has no map until the restore is repeated. Charger connected, ignition on, engine off. Do you have a backup of the current map?', 'Restore ECM map'))) return;
+  if (!(await hdConfirm('Last confirmation: erase and rewrite the ECM calibration now?', 'Restore ECM map'))) return;
+  if (btn) btn.disabled = true;
+  try {
+    const prelude = document.getElementById('ecm-restore-prelude');
+    const fd = new FormData();
+    fd.append('map', new Blob([bytes], { type: 'application/octet-stream' }), 'map.bin');
+    if (st) st.textContent = 'Uploading map to the dongle...';
+    const q = '?size=' + bytes.length + ((prelude && !prelude.checked) ? '&prelude=0' : '');
+    const resp = await fetch('/api/ecm/special/map/restore' + q, { method: 'POST', body: fd });
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok || !j.ok) throw new Error(j.error || ('HTTP ' + resp.status));
+    const last = await ecmMapPoll(st, '');
+    if (st && last && !last.running) st.textContent = (last.ok ? 'DONE. ' : 'FAILED. ') + (last.message || '');
+  } catch (err) {
+    if (st) st.textContent = 'Restore failed: ' + (err && err.message ? err.message : err);
+  } finally {
+    if (btn) btn.disabled = !ecmRestoreImg;
+  }
+}
+
+// ---- Harley VIN / Calibration-ID decode + EXACT map-layout lookup (all client-side, so the firmware stays
+// light). The layout decode below is a faithful port of the original app's own MapLayout.Bike.setVin() -> version
+// -> layout pipeline (decompiled), so it matches the dongle exactly - not a heuristic. The decoded identity is
+// written into the backup file's label block (block 95), the same place the original app writes
+// "STOCK map: <cal> for <VIN>". ----
+
+// 17th-char-10 model-year code (ISO 3779, as HD uses it). Covers the 2001-2017 bikes and beyond.
+const HD_VIN_YEAR = { A:2010,B:2011,C:2012,D:2013,E:2014,F:2015,G:2016,H:2017,J:2018,K:2019,L:2020,M:2021,N:2022,P:2023,R:2024,S:2025,T:2026,V:2027,W:2028,X:2029,Y:2030,'1':2001,'2':2002,'3':2003,'4':2004,'5':2005,'6':2006,'7':2007,'8':2008,'9':2009 };
+
+function hdDecodeVin(vin) {
+  const out = { valid:false, raw:vin||'' };
+  if (!vin || vin.length !== 17) { out.note = 'VIN not 17 chars'; return out; }
+  vin = vin.toUpperCase();
+  out.valid = true;
+  out.wmi = vin.slice(0,3);
+  out.make = (out.wmi[0] === '1' || out.wmi[0] === '5') && out.wmi[1] === 'H' && out.wmi[2] === 'D' ? 'Harley-Davidson' : 'unknown (' + out.wmi + ')';
+  out.year = HD_VIN_YEAR[vin[9]] || null;      // position 10
+  out.plant = vin[10];                          // position 11
+  out.serial = vin.slice(11);                   // positions 12-17
+  return out;
+}
+
+// Calibration ID like "16T1030001": [0:2]=model year (two digits), [2]=platform letter, rest=cal number.
+const HD_CAL_PLATFORM = { T:'Touring', X:'Street/XG', S:'Softail', D:'Dyna', E:'Sportster/XL', G:'Softail/FL', W:'Trike', Z:'CVO/Special' };
+function hdDecodeCal(cal) {
+  const out = { raw:cal||'' };
+  if (!cal || cal.length < 4) return out;
+  const yy = parseInt(cal.slice(0,2), 10);
+  if (!isNaN(yy)) out.year = 2000 + yy;
+  out.platformLetter = cal[2];
+  out.platform = HD_CAL_PLATFORM[cal[2]] || ('platform ' + cal[2]);
+  return out;
+}
+
+// The 14 per-layout map descriptors verified from the original tool firmware.
+// {PAGE,OFFSET,LEN} for editable regions A and B; keyed by the ECU "version" the original app derives.
+const HD_MAP_LAYOUTS = [
+  { name:'MapSoftail2011',     ver:241, plat:'Softail',  years:[2011],      A:[0x81,0xBF,0x36], B:[0x81,0xAE,0x11] },
+  { name:'MapSoftail2012',     ver:357, plat:'Softail',  years:[2012,2013], A:[0x80,0x7A,0x36], B:[0x80,0x69,0x11] },
+  { name:'MapSportster2014',   ver:374, plat:'Sportster',years:[2014,2015,2016,2017,2018,2019,2020], A:[0x80,0xB7,0x36], B:[0x80,0xA6,0x11] },
+  { name:'MapStreet2015',      ver:375, plat:'Street',   years:[2015,2016,2017,2018,2019,2020], A:[0x80,0xB7,0x36], B:[0x80,0xA6,0x11] },
+  { name:'ECMFirmware414',     ver:414, plat:'',         years:[],          A:[0x80,0xC2,0x36], B:[0x80,0xB1,0x11] },
+  { name:'MapTouring2014',     ver:614, plat:'Touring',  years:[2014,2015,2016], A:[0x8C,0x61,0x36], B:[0x8C,0x3F,0x22] },
+  { name:'ECMFirmware618',     ver:618, plat:'Touring',  years:[2016],      A:[0x8C,0x71,0x36], B:[0x8C,0x4F,0x22] },
+  { name:'ECMFirmware621',     ver:621, plat:'Touring',  years:[2016],      A:[0x8C,0x71,0x36], B:[0x8C,0x4F,0x22] },
+  { name:'ECMFirmware721_723', ver:721, plat:'Touring M8',years:[2017,2018],A:[0x8D,0x60,0x2A], B:[0x8D,0x42,0x1E] },
+  { name:'ECMFirmware822',     ver:822, plat:'M8',       years:[2017,2018], A:[0x90,0x93,0x2A], B:[0x90,0x75,0x1E] },
+  { name:'ECMFirmware823',     ver:823, plat:'M8',       years:[2018],      A:[0x90,0xB3,0x2A], B:[0x90,0x95,0x1E] },
+  { name:'ECMFirmware824',     ver:824, plat:'M8',       years:[2018,2019], A:[0x90,0xB3,0x2A], B:[0x90,0x95,0x1E] },
+  { name:'ECMFirmware921',     ver:921, plat:'M8',       years:[2019,2020], A:[0x92,0x78,0x2A], B:[0x92,0x5A,0x1E] },
+  { name:'ECMFirmware941_942', ver:941, plat:'M8',       years:[2020,2021], A:[0x92,0x8C,0x2A], B:[0x92,0x6E,0x1E] }
+];
+function hdFmtDescr(d) { return '{' + d.map(x => '0x' + x.toString(16).toUpperCase().padStart(2,'0')).join(',') + '}'; }
+
+// Version number -> layout name. EXACT switch from the original app (BikeMaps.init_parameters), as decompiled.
+const HD_VERSION_TO_LAYOUT = {
+  9:'ECMFirmware9', 44:'ECMFirmware44', 159:'ECMFirmware159', 171:'ECMFirmware171', 176:'ECMFirmware176',
+  200:'ECMFirmware200', 202:'ECMFirmware202_204', 204:'ECMFirmware202_204', 205:'ECMFirmware205', 218:'ECMFirmware218',
+  241:'MapSoftail2011', 242:'MapSoftail2011', 357:'MapSoftail2012', 358:'MapSoftail2012',
+  374:'MapSportster2014', 375:'MapStreet2015', 414:'ECMFirmware414', 415:'ECMFirmware414',
+  614:'MapTouring2014', 617:'MapTouring2014', 618:'ECMFirmware618', 621:'ECMFirmware621',
+  721:'ECMFirmware721_723', 723:'ECMFirmware721_723', 822:'ECMFirmware822', 823:'ECMFirmware823',
+  824:'ECMFirmware824', 921:'ECMFirmware921', 941:'ECMFirmware941_942', 942:'ECMFirmware941_942'
+};
+
+// EXACT port of the original app's com...MapLayout.Bike.setVin() -> ECU version number (not a heuristic).
+// Returns the version int, or null if the VIN is unusable. VIN chars are 0-based; sub(a,b)=chars a..b-1.
+function hdVinToMapVersion(vin) {
+  if (!vin || vin.length < 10) return null;
+  vin = vin.toUpperCase();
+  const c4 = vin[4];
+  const sub = (a,b) => vin.substring(a,b);
+  const isCvoDyna    = () => sub(4,7) === 'PS8';
+  const isCvoSoftail = () => ['TD','TF'].indexOf(sub(4,6))>=0 || ['TG9','PY9','PT9'].indexOf(sub(4,7))>=0;
+  const isCvoTouring = () => ['TE','PG','TA','PX','PZ','PR'].indexOf(sub(4,6))>=0 || ['TC8','PV8','PV4','TCL'].indexOf(sub(4,7))>=0;
+  const y = vin.charCodeAt(9);   // switch on the model-year char
+  switch (y) {
+    case 55: // '7' 2007
+      if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G') { if (c4!=='F'&&c4!=='K') {
+        if (!isCvoSoftail()) { if (!isCvoTouring()) { return 176; } return 159; } return 176;
+      } return 159; } return 176; } return 176; } return 176;
+    case 56: // '8' 2008
+      if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G') { if (c4!=='F'&&c4!=='K') {
+        if (!isCvoSoftail()) { if (!isCvoTouring()) { return 176; } return 204; } return 176;
+      } return 202; } return 176; } return 176; } return 176;
+    case 57: // '9' 2009
+      if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G') { if (c4!=='M'&&c4!=='F'&&c4!=='K') {
+        if (!isCvoSoftail()) { if (!isCvoTouring()) { return 176; } return 218; } return 176;
+      } return 9; } return 176; } return 176; } return 176;
+    case 65: // 'A' 2010
+      if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G') { if (c4!=='M'&&c4!=='F'&&c4!=='K') {
+        if (!isCvoSoftail()) { if (!isCvoTouring()) { return 176; } return 44; } return 176;
+      } return 9; } return 176; } return 176; } return 176;
+    case 66: // 'B' 2011
+      if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G') { if (c4!=='M'&&c4!=='F'&&c4!=='K') {
+        if (!isCvoSoftail()) { if (!isCvoTouring()) { return 241; } return 44; } return 241;
+      } return 44; } return 176; } return 241; } return 176;
+    case 67: // 'C' 2012
+      if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G') { if (c4!=='M'&&c4!=='F'&&c4!=='K') {
+        if (!isCvoSoftail()) { if (!isCvoTouring()) { return 357; } return 44; } return 358;
+      } return 44; } else { return sub(4,6)!=='GZ' ? 357 : 358; } } return 357; } return 176;
+    case 68: // 'D' 2013
+      if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G'&&c4!=='V') { if (c4!=='M'&&c4!=='F'&&c4!=='K') {
+        if (!isCvoSoftail()) { if (!isCvoTouring()) { return 357; } return 44; } return 358;
+      } return 44; } else { return sub(4,6)!=='GZ' ? 357 : 358; } } return 357; } return 176;
+    case 69: // 'E' 2014
+      if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G'&&c4!=='V') { if (c4!=='F'&&c4!=='K') { if (c4!=='M') {
+        if (sub(4,6)!=='TF'&&sub(4,6)!=='TD') { if (sub(4,6)!=='TE'&&sub(4,6)!=='PG') { return 357; } return 614; } return 614;
+      } return 614; } return 614; } else { return sub(4,6)!=='GZ' ? 357 : 358; } } return 357; } return 374;
+    case 70: // 'F' 2015
+      if (c4!=='N') { if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G'&&c4!=='V') { if (c4!=='F'&&c4!=='K') { if (c4!=='M') {
+        if (sub(4,6)!=='TF') { if (sub(4,6)!=='TE'&&sub(4,6)!=='TA'&&sub(4,6)!=='PX') { return 357; } return 614; } return 614;
+      } return 614; } return 614; } else { return sub(4,6)!=='GZ' ? 357 : 358; } } return 357; } return 374; }
+      return sub(5,6)!=='A' ? 374 : 375;
+    case 71: // 'G' 2016
+      if (c4!=='N') { if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G'&&c4!=='V') { if (c4!=='F'&&c4!=='K') { if (c4!=='M') {
+        if (sub(4,6)!=='TF'&&sub(4,7)!=='TG9') { if (sub(4,6)!=='TE'&&sub(4,6)!=='TA'&&sub(4,6)!=='PX') { return 617; } return 614; } return 614;
+      } return 614; } return 614; } else { if (sub(4,7)!=='GS8') { return sub(4,6)!=='GZ' ? 357 : 358; } return 617; } } return 617; } return 374; }
+      return 374;
+    case 72: // 'H' 2017
+      if (c4!=='N') { if (c4!=='L'&&c4!=='C') { if (c4!=='B'&&c4!=='J') { if (c4!=='G'&&c4!=='V') { if (c4!=='F'&&c4!=='K') { if (c4!=='M') {
+        if (sub(4,6)!=='TF'&&sub(4,7)!=='TG9') { if (sub(4,6)!=='TE'&&sub(4,6)!=='TA'&&sub(4,6)!=='PX') { return 617; } return 723; } return 614;
+      } return 723; } return 723; } else { return sub(4,7)!=='GS8' ? 414 : 617; } } return 617; } return 414; }
+      return 414;
+    case 74: // 'J' 2018
+      if (c4!=='N') { if (c4!=='L'&&c4!=='C') { if (c4!=='F'&&c4!=='K') { if (c4!=='M') { return 824; } return 723; } return 723; } return 415; }
+      return 415;
+    case 75: // 'K' 2019
+      if (c4!=='N') { if (c4!=='L'&&c4!=='C') { if (c4!=='F'&&c4!=='K') { if (c4!=='M') { return 824; } return 723; } return 921; } return 415; }
+      return 415;
+    case 76: // 'L' 2020
+      if (c4!=='N') { if (c4!=='L'&&c4!=='C') { if (c4!=='F'&&c4!=='K') { if (c4!=='M') { return 824; } return 723; } return 942; } return 415; }
+      return 415;
+    case 77: // 'M' 2021
+      return 415;
+    case 78: // 'N' 2022
+      return 415;
+    default:
+      return 357; // SOFTAIL_2012 fallback (matches the app's default)
+  }
+}
+
+// VIN -> version -> layout, the EXACT original pipeline. Adds the A/B descriptors when the layout is one of the 14
+// whose addresses are in the local table (docs section 8); otherwise name+version only.
+function hdMapLayoutFromVin(vin) {
+  const version = hdVinToMapVersion(vin);
+  if (version == null) return null;
+  const name = HD_VERSION_TO_LAYOUT[version] || null;
+  const descr = HD_MAP_LAYOUTS.find(l => l.name === name) || null;
+  return { exact:true, version, name: name || ('version ' + version), A: descr ? descr.A : null, B: descr ? descr.B : null };
+}
+
 // Generic VIN read/write for every module's VIN card (ECM, ABS, SPDO, RAD - all route through
 // /api/<module>/special/vin/{read,write} via ecmSpcPost(), which already targets the open module's base
 // path). `prefix` is the card's DOM-id prefix ('ecm-vin', 'abs-vin', 'spdo-vin', 'rad-vin').
@@ -4062,6 +5601,39 @@ function procAdvance(answer, busyMsg) {
 function procLiveTick() {
   fetch('/api/proc/live', { cache: 'no-store' }).then(r => r.json()).then(d => {
     const telemEl = document.getElementById('proc-modal-telem');
+
+    // ---- J1850-VPW procedures (firmware reports "sw"/"run" instead of a pressure) ----
+    // Automatic phase: the ABS outputs are energized by the firmware. Show what the module reports and
+    // fetch the next prompt as soon as the phase is over (or was aborted by a safety check).
+    if (procGate === 'run') {
+      if (!d || d.run !== true) { procStopLive(); procModalBusy(true); procPostRaw('step', 'answer=2').then(procRender); return; }
+      if (telemEl) {
+        telemEl.innerHTML =
+          '<div>ABS pump motor: ' + (d.pump ? '<span style="color:#22c55e;font-weight:600">RUNNING</span>' : (d.motor_cmd ? 'commanded, no feedback yet' : 'off')) + '</div>' +
+          '<div>' + (d.side === 'rear' ? 'Rear brake pedal' : 'Front brake lever') + ': ' + (d.sw === 1 ? 'applied' : (d.sw === 0 ? 'released' : 'reading…')) + '</div>' +
+          (d.abs_fail ? '<div style="opacity:0.75">ABS module reports a fault (ABS Failed bit set).</div>' : '');
+        telemEl.style.display = '';
+      }
+      return;
+    }
+    // Press / release gate from the brake SWITCH (VPW ABS exposes no pressure read-out).
+    if (d && typeof d.sw === 'number' && (procGate === 'press' || procGate === 'release')) {
+      const what = (d.side === 'rear') ? 'Rear brake pedal' : 'Front brake lever';
+      const sat = (procGate === 'press') ? (d.sw === 1) : (d.sw === 0);
+      const state = d.sw === 1 ? 'APPLIED' : (d.sw === 0 ? 'released' : 'reading…');
+      const hint = sat ? (procGate === 'press' ? 'holding…' : 'released…') : (procGate === 'press' ? 'apply and hold the brake' : 'release the brake');
+      procGateCount = sat ? (procGateCount + 1) : 0;
+      const pct = Math.min(100, Math.round(procGateCount / PROC_GATE_CONFIRM_READS * 100));
+      if (telemEl) {
+        telemEl.innerHTML = spcEsc(what + ' switch: ' + state + '  —  ' + hint) +
+          '<div style="margin-top:7px;height:9px;border-radius:5px;background:rgba(255,255,255,0.12);overflow:hidden">' +
+          '<div style="height:100%;width:' + pct + '%;background:#ff8a00;transition:width 0.15s"></div></div>';
+        telemEl.style.display = '';
+      }
+      if (procGateCount >= PROC_GATE_CONFIRM_READS) procAdvance(1, procBusyMessage(procLast && procLast.prompt));
+      return;
+    }
+
     const kpa = (d && d.ok && typeof d.mc_kpa === 'number') ? d.mc_kpa : -1;
     const have = kpa >= 0;
     let line = have ? ('Brake pressure: ' + Math.round(kpa) + ' kPa') : 'Brake pressure: reading…';
@@ -4127,7 +5699,7 @@ function procLiveTick() {
 
 function procStartLive(gate) {
   procStopLive();
-  procGate = (gate === 'press' || gate === 'release' || gate === 'pumpwait') ? gate : null;
+  procGate = (gate === 'press' || gate === 'release' || gate === 'pumpwait' || gate === 'run') ? gate : null;
   procGateCount = 0;
   if (procGate === 'pumpwait') { procPumpStart = Date.now(); procPumpLastOn = Date.now(); procPumpSeenOn = false; procPressRing = []; procPumpPulses = 0; procPumpPrevOn = false; }
   procLiveTick();
@@ -4168,6 +5740,13 @@ function procRender(result) {
   if (isInput) {
     addBtn('Cancel', 'btn-secondary', procAbort);
     addBtn('Submit', 'btn-primary', procSubmitInput);
+  } else if (result.gate === 'run') {
+    // VPW automatic phase (ABS outputs energized): no Continue, and Cancel stops IMMEDIATELY - no
+    // "are you sure" step in between while the pump/valves are live.
+    addBtn('Stop', 'btn-danger', () => { procStopLive(); procModalBusy(true); procPostRaw('abort', '').then(procRender); });
+    // Developer test mode: end this automatic phase now and go to the next step (firmware honours answer=3
+    // only while Developer test is enabled).
+    if (hdDevTestEnabled) addBtn('Continue (debug)', 'btn-secondary', () => { procStopLive(); procModalBusy(true); procPostRaw('step', 'answer=3').then(procRender); });
   } else if (result.gate === 'pumpwait') {
     // Live monitor; Continue unlocks after the 3rd pump pulse (or the 3-min safety cap auto-advances).
     addBtn('Cancel', 'btn-danger', procAbort);
@@ -4188,7 +5767,7 @@ function procRender(result) {
     addBtn('Continue', 'btn-primary', () => procStep(1));
   }
   // Live pressure feed only where it's needed: the press/release gates and the pump-wait monitor.
-  if (result.gate === 'press' || result.gate === 'release' || result.gate === 'pumpwait') procStartLive(result.gate);
+  if (result.gate === 'press' || result.gate === 'release' || result.gate === 'pumpwait' || result.gate === 'run') procStartLive(result.gate);
 }
 
 // ABS bleed confirm: everything the operator needs before starting (bike-on-stand, the common safety
@@ -4216,7 +5795,7 @@ function procConfirmText(procId, funcDef) {
 }
 
 async function procStart(procId, key) {
-  const funcDef = ((ecmSpc.cat && ecmSpc.cat.functions) || []).find(f => f.key === key);
+  const funcDef = ((ecmSpc.cat && ecmSpc.cat.functions) || []).find(f => f.key === key) || vpwProcFuncs().find(f => f.key === key);
   procTitle = funcDef ? funcDef.name : 'Procedure';
   if (!(await hdConfirm(procConfirmText(procId, funcDef), 'Start ' + procTitle))) return;
   procActiveKey = key; procStartKey = key;
@@ -4414,6 +5993,22 @@ function applyStatusTelemetry(statusData) {
     stUdsCounters.textContent = `UDS Q/R: ${statusData.uds_queries || 0} / ${statusData.uds_replies || 0} · Filter: 0x7C0-0x7FF`;
   }
 
+  // J1850-VPW bus health (active bus + PHY frame/CRC counters) - mirrors the CAN activity/bus-off
+  // display above, in the global bar's segmented toggle row (see setBusMode()). Skip this sync
+  // entirely while busSwitchPending (a bus-switch POST is still in flight) - otherwise a /api/status
+  // poll started just before the click can land with the OLD bus and flip the toggle back for a
+  // moment before the next poll corrects it again (the "jumps back for half a second" glitch).
+  if (statusData.active_bus && !busSwitchPending) {
+    currentBus = statusData.active_bus === 'vpw' ? 'vpw' : 'can';
+    updateBusToggleUi();
+  }
+  const busHealthLine = document.getElementById('bus-health-line');
+  if (busHealthLine) {
+    busHealthLine.textContent = (currentBus === 'vpw')
+      ? `VPW PHY: ${statusData.vpw_ready ? 'Ready' : 'Not Ready'} · TX ${statusData.vpw_tx || 0} / RX ${statusData.vpw_rx || 0} / CRC Err ${statusData.vpw_crc_err || 0}`
+      : `CAN: RX ${statusData.can_rx || 0} / TX ${statusData.can_tx || 0} / Err ${statusData.can_err || 0}`;
+  }
+
   const stNodeBadge = document.getElementById('st-node-badge');
   if (stNodeBadge && statusData.node_name) stNodeBadge.textContent = statusData.node_name;
 
@@ -4570,16 +6165,129 @@ function openSettingsModal() {
       setVal('cfg-tja-stb-pin', cfg.tja_stb_pin);
       setVal('cfg-tja-en-pin', cfg.tja_en_pin);
       setVal('cfg-tja-err-pin', cfg.tja_err_pin);
+      setVal('cfg-vpw-tx-pin', cfg.vpw_tx_pin);
+      setVal('cfg-vpw-rx-pin', cfg.vpw_rx_pin);
       // Passwords are intentionally never returned by the server (write-only fields) -
-      // leave cfg-sta-pass / any AP password field exactly as the static HTML has it.
+      // leave cfg-sta-pass / cfg-ap-pass exactly as the static HTML has it.
       handleCanChipTypeChange();
     })
     .catch(() => {});
   canLogFlagRefresh();    // sync the CAN traffic log checkbox
   devTestFlagRefresh();   // sync the developer test checkbox
+  elmFlagRefresh();       // sync the ELM327 server switch
 }
 function closeSettingsModal() {
   document.getElementById('modal-settings').classList.remove('show');
+}
+
+// ----------------------------------------------------------------------------
+// J1850-VPW hardware bench test (Settings modal) - bare-metal PHY validation with a scope or a
+// self-loopback, independent of any ECU/module (src/vpw/handler/vpw_hwtest.*). Two tools:
+//  1) Raw TX loop: transmit a fixed packet on a loop (continuous or periodic) to probe the TX path.
+//  2) Loopback self-test: send N frames and verify each one echoes back byte-for-byte (the VPW wire
+//     is single-bidirectional, so a healthy transceiver/wiring loops its own TX onto RX).
+// ----------------------------------------------------------------------------
+let vpwHwTestRunning = false;
+
+function vpwHwTestToggle() {
+  if (vpwHwTestRunning) { vpwHwTestStop(); return; }
+  const packet = (document.getElementById('vpwhw-tx-packet') || {}).value || '';
+  const periodEl = document.getElementById('vpwhw-tx-period');
+  let period = periodEl ? parseInt(periodEl.value, 10) : 0;
+  if (isNaN(period) || period < 0) period = 0;
+  if (period > 5000) period = 5000;
+
+  const statusEl = document.getElementById('vpwhw-tx-status');
+  const btnLbl = document.getElementById('vpwhw-tx-btn-lbl');
+  if (statusEl) { statusEl.textContent = 'Starting...'; statusEl.style.color = 'var(--text-muted)'; }
+
+  fetch('/api/uds/vpw_hwtest/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `packet=${encodeURIComponent(packet)}&period_ms=${period}`
+  })
+    .then(r => r.json())
+    .then(data => {
+      if (data && data.ok) {
+        vpwHwTestRunning = true;
+        if (btnLbl) btnLbl.textContent = 'Stop';
+        if (statusEl) { statusEl.textContent = 'Transmitting on a loop...'; statusEl.style.color = '#10b981'; }
+        vpwHwTestPollStatus();
+      } else {
+        if (statusEl) { statusEl.textContent = (data && data.error) || 'Failed to start.'; statusEl.style.color = '#f43f5e'; }
+      }
+    })
+    .catch(() => { if (statusEl) { statusEl.textContent = 'Failed to start (no response).'; statusEl.style.color = '#f43f5e'; } });
+}
+
+function vpwHwTestStop() {
+  fetch('/api/uds/vpw_hwtest/stop', { method: 'POST' }).catch(() => {});
+  vpwHwTestRunning = false;
+  const btnLbl = document.getElementById('vpwhw-tx-btn-lbl');
+  const statusEl = document.getElementById('vpwhw-tx-status');
+  if (btnLbl) btnLbl.textContent = 'Start';
+  if (statusEl) { statusEl.textContent = 'Stopped.'; statusEl.style.color = 'var(--text-muted)'; }
+}
+
+function vpwHwTestPollStatus() {
+  if (!vpwHwTestRunning) return;
+  fetch('/api/uds/vpw_hwtest/status')
+    .then(r => r.json())
+    .then(data => {
+      const statusEl = document.getElementById('vpwhw-tx-status');
+      if (!data || !data.running) {
+        vpwHwTestRunning = false;
+        const btnLbl = document.getElementById('vpwhw-tx-btn-lbl');
+        if (btnLbl) btnLbl.textContent = 'Start';
+        if (statusEl) { statusEl.textContent = 'Stopped.'; statusEl.style.color = 'var(--text-muted)'; }
+        return;
+      }
+      if (statusEl) statusEl.textContent = `Transmitting on a loop... ${data.count || 0} frames sent.`;
+      setTimeout(vpwHwTestPollStatus, 500);
+    })
+    .catch(() => { setTimeout(vpwHwTestPollStatus, 1000); });
+}
+
+function vpwHwTestRunLoopback() {
+  const packet = (document.getElementById('vpwhw-lb-packet') || {}).value || '';
+  const framesEl = document.getElementById('vpwhw-lb-frames');
+  let frames = framesEl ? parseInt(framesEl.value, 10) : 20;
+  if (isNaN(frames) || frames < 1) frames = 1;
+  if (frames > 1000) frames = 1000;
+
+  const statusEl = document.getElementById('vpwhw-lb-status');
+  const btn = document.getElementById('vpwhw-lb-btn');
+  const btnLbl = document.getElementById('vpwhw-lb-btn-lbl');
+  if (btn) btn.disabled = true;
+  if (btnLbl) btnLbl.textContent = 'Running...';
+  if (statusEl) { statusEl.textContent = `Sending ${frames} frame(s)...`; statusEl.style.color = 'var(--text-muted)'; }
+
+  fetch('/api/uds/vpw_hwtest/loopback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `packet=${encodeURIComponent(packet)}&frames=${frames}`
+  })
+    .then(r => r.json())
+    .then(data => {
+      if (btn) btn.disabled = false;
+      if (btnLbl) btnLbl.textContent = 'Run loopback';
+      if (!statusEl) return;
+      if (!data || !data.ok) {
+        statusEl.textContent = (data && data.error) || 'No response.';
+        statusEl.style.color = '#f43f5e';
+        return;
+      }
+      const allOk = data.pass === data.sent && data.sent > 0;
+      statusEl.style.color = allOk ? '#10b981' : '#f43f5e';
+      statusEl.textContent = `Sent ${data.sent} · OK ${data.pass} · Failed ${data.failed} ` +
+        `(timeouts ${data.timeouts}, CRC errors ${data.crc_errors}, mismatches ${data.mismatches}).` +
+        (allOk ? ' Loopback healthy.' : '');
+    })
+    .catch(() => {
+      if (btn) btn.disabled = false;
+      if (btnLbl) btnLbl.textContent = 'Run loopback';
+      if (statusEl) { statusEl.textContent = 'No response.'; statusEl.style.color = '#f43f5e'; }
+    });
 }
 
 // (The RADIO 0x27 unlock is always performed now - the radio needs Security Access for writes, so the
@@ -4620,6 +6328,140 @@ function handleDevTestToggle() {
   const en = chk && chk.checked ? '1' : '0';
   fetch('/api/settings/devtest?enabled=' + en, { method: 'POST', cache: 'no-store' })
     .then(r => r.json()).then(f => applyDevTestFlag(!!f.devtest_enabled)).catch(() => {});
+}
+
+// ---- ELM327 mode (switch on the main screen and in the ELM327 view; persisted to NVS, default OFF) ----
+// ON turns the device into an ELM327 adapter at once (no reboot): the diagnostic functions stop, TCP
+// port 35000 opens for one OBD app and this page reloads into the ELM327 view (header + ELM status).
+// OFF does the opposite. The firmware refuses ON while a map backup/restore or a guided procedure runs.
+let elmSwitchBusy = false;
+let adapterProto = 'elm';       // protocol the device is serving (adapter view)
+function applyElmFlag(enabled) {
+  const sel = document.getElementById('adapter-select');   // main screen: the diagnostic UI is only shown while the adapter is OFF
+  if (sel && !enabled) sel.value = '';
+}
+function adapterSelectSync() {
+  const m = document.getElementById('adapter-select'); if (m) m.value = '';
+  const v = document.getElementById('adapter-select-v'); if (v) v.value = adapterProto;
+}
+function adapterSelectChanged(sel) {
+  const proto = sel.value || null;
+  if (elmSwitchBusy) { adapterSelectSync(); return; }
+  setAdapterMode(proto);
+}
+function elmFlagRefresh() {
+  fetch('/api/flags', { cache: 'no-store' }).then(r => r.json()).then(f => applyElmFlag(!!f.elm_enabled)).catch(() => {});
+}
+// proto: 'elm' | 'gvret' | 'slcan' = switch the device to that adapter; null = back to the diagnostic UI.
+function setAdapterMode(proto) {
+  const on = !!proto;
+  if (elmSwitchBusy || (!on && !elmModeActive) || (on && elmModeActive && proto === adapterProto)) return;
+  elmSwitchBusy = true;
+  fetch('/api/settings/elm?enabled=' + (on ? '1&proto=' + proto : '0'), { method: 'POST', cache: 'no-store' })
+    .then(r => r.json())
+    .then(f => {
+      if (f && !!f.elm_enabled === on) { elmReload(); return; }
+      adapterSelectSync();
+      if (f && f.message) alert(f.message);
+    })
+    .catch(() => { adapterSelectSync(); })
+    .finally(() => { elmSwitchBusy = false; });
+}
+function setElmMode(on) { setAdapterMode(on ? 'elm' : null); }
+let adapterFilterOn = true;
+function toggleAdapterFilter() { setAdapterFilter(!adapterFilterOn); }
+function setAdapterFilter(on) {
+  fetch('/api/settings/elm?filter=' + (on ? '1' : '0'), { method: 'POST', cache: 'no-store' })
+    .then(r => r.json()).then(() => elmRefresh()).catch(() => {});
+}
+
+// ELM327 view: everything it shows comes from /api/elm/status and /api/status (no bus traffic).
+let elmStatus = null, elmDevStatus = null;
+function elmDraw() {
+  const v = x => (x === '' || x === undefined || x === null) ? '-' : x;
+  const yn = x => x ? 'on' : 'off';
+  const esc = x => String(x).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const tb = (id, rows) => { const el = document.getElementById(id); if (el) el.innerHTML = rows.map(r => `<tr><td>${r[0]}</td><td>${esc(v(r[1]))}</td></tr>`).join(''); };
+  const j = elmStatus, d = elmDevStatus;
+  if (j) {
+    const st = document.getElementById('elm-state');
+    if (st) { st.classList.toggle('on', !!j.active); st.textContent = j.active ? ('App connected: ' + j.peer) : `Waiting for ${j.proto === 'ELM327' ? 'an OBD app' : 'a ' + j.proto + ' app'} to connect`; }
+    const ad = document.getElementById('elm-addr');
+    if (ad) ad.textContent = j.ip + ' : ' + j.port + ' (TCP)';
+    adapterProto = j.proto === 'GVRET' ? 'gvret' : j.proto === 'SLCAN' ? 'slcan' : 'elm';
+    const act = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('active', !!on); };
+    const selV = document.getElementById('adapter-select-v');
+    if (selV && document.activeElement !== selV && !elmSwitchBusy) selV.value = adapterProto;
+    adapterFilterOn = !!j.filter;
+    act('btn-adpf', adapterFilterOn);
+    const ml = document.getElementById('elm-mode-line'); if (ml) ml.textContent = j.proto + ' adapter mode';
+    const sh = document.getElementById('elm-session-head'); if (sh) sh.textContent = j.proto + ' session';
+    const hint = document.getElementById('elm-hint');
+    if (hint) hint.textContent = (adapterProto === 'elm'
+      ? 'The device now works as an ELM327 adapter (CAN 500 kbps = protocol 6, J1850-VPW = protocol 2, one app at a time).'
+      : adapterProto === 'gvret'
+        ? 'The device now works as a GVRET adapter (SavvyCAN: network connection, this IP; it also announces itself by UDP broadcast on port 17222). CAN only, one app at a time; every received frame is sent to the app.'
+        : 'The device now works as an SLCAN / LAWICEL adapter (for example python-can: interface slcan, channel socket://IP:3333). CAN only, one app at a time; frames flow after the app opens the channel (O).')
+      + ' The diagnostic functions are off. Set Adapter to OFF to disconnect the app and return to the diagnostic UI.';
+    if (adapterProto !== 'elm') tb('elm-t1', [
+      ['Connected', j.active ? `${j.connected_s} s` : ''],
+      ['Channel', j.active ? ((j.channel_open ? 'open' : 'closed') + (j.listen_only ? ', listen only' : '')) : ''],
+      ['CAN bit rate', (j.can_bitrate / 1000) + ' kbps (fixed by the device settings)'],
+      ['Frames to app / from app', `${j.frames_rx} / ${j.frames_tx}`],
+      ['Held back by the filter / refused from app', `${j.filtered} / ${j.tx_refused}`],
+      ['Lost (queue full)', j.dropped],
+      ['ID filter', j.filter ? '7DF..7FF only' : 'off'],
+      ['Sessions / refused', `${j.sessions} / ${j.rejected}`],
+      ['Last session ended', j.last_end]]);
+    else tb('elm-t1', [
+      ['Protocol', j.active ? j.protocol : ''],
+      ['Connected / idle', j.active ? `${j.connected_s} s / ${j.idle_s} s (timeout ${j.idle_timeout_s} s)` : ''],
+      ['Last command', j.last_cmd], ['Last answer', j.last_resp],
+      ['Requests (total)', j.requests],
+      ['NO DATA / BUS BUSY / errors', `${j.no_data} / ${j.bus_busy} / ${j.errors}`],
+      ['CAN mode', j.raw_can ? 'raw frames (ATCAF0)' : 'formatted, ISO-TP (ATCAF1)'],
+      ['Header (ATSH)', j.header], ['Timeout (ATST)', j.timeout_ms + ' ms'],
+      ['Echo / headers / spaces / LF', `${yn(j.echo)} / ${yn(j.headers)} / ${yn(j.spaces)} / ${yn(j.linefeeds)}`],
+      ['ID filter', j.filter ? '7DF..7FF only' : 'off'],
+      ['Sessions / refused', `${j.sessions} / ${j.rejected}`],
+      ['Last session ended', j.last_end]]);
+  }
+  if (d) {
+    tb('elm-t2', [
+      ['CAN', `${d.bus_state}, ${d.can_bitrate} kbps`],
+      ['CAN RX / TX / errors', `${d.can_rx} / ${d.can_tx} / ${d.can_err}`],
+      ['VPW PHY', d.vpw_ready ? 'ready' : 'not ready'],
+      ['VPW TX / RX / CRC errors', `${d.vpw_tx} / ${d.vpw_rx} / ${d.vpw_crc_err}`],
+      ['Bus tried first (auto)', String(d.active_bus).toUpperCase()]]);
+    tb('elm-t3', [
+      ['Wi-Fi', `${d.wifi_mode} "${d.wifi_ssid}"` + (d.wifi_mode === 'STA' ? `, ${d.rssi} dBm` : '')],
+      ['Free heap', d.free_heap + ' B'],
+      ['Uptime', `${Math.floor(d.uptime / 3600)} h ${Math.floor(d.uptime % 3600 / 60)} min ${d.uptime % 60} s`],
+      ['Firmware', `v${d.fw_version} build ${d.fw_build}`]]);
+  }
+}
+let elmRefreshInFlight = false;
+function elmRefresh() {
+  if (!elmModeActive || elmSwitchBusy || elmRefreshInFlight || document.hidden) return;
+  elmRefreshInFlight = true;
+  fetch('/api/elm/status', { cache: 'no-store' }).then(r => r.json())
+    .then(j => {
+      noteDeviceContact();
+      if (!j.enabled) { elmReload(); return null; }
+      elmStatus = j; elmDraw();
+      return fetch('/api/status', { cache: 'no-store' }).then(r => r.json());
+    })
+    .then(d => { if (d) { noteDeviceContact(); elmDevStatus = d; elmDraw(); applyStatusTelemetry(d); } })
+    .catch(() => {})
+    .finally(() => { elmRefreshInFlight = false; });
+}
+function elmEnterView() {
+  elmModeActive = true;
+  document.querySelectorAll('.view-screen').forEach(el => el.classList.toggle('hidden', el.id !== 'view-elm'));
+  const hw = document.getElementById('vpwhw-section');   // VPW bench test needs the bus: not available in ELM327 mode
+  if (hw) hw.style.display = 'none';
+  elmRefresh();
+  setInterval(elmRefresh, 2000);
 }
 
 // ---- DTC reference lookup (offline, 1,685-code English database) ----
@@ -4853,7 +6695,12 @@ function handleSaveSettings(e) {
   const wifiMode = (document.getElementById('cfg-wifi-mode') || {}).value || 'STA';
   const staSsid = (document.getElementById('cfg-sta-ssid') || {}).value || 'ESP32-HD';
   const staPass = (document.getElementById('cfg-sta-pass') || {}).value || '1122334455';
-  const apSsid = (document.getElementById('cfg-ap-ssid') || {}).value || 'ESP-32-HD';
+  const apSsid = (document.getElementById('cfg-ap-ssid') || {}).value || 'ESP32-HD-AP';
+  // No '|| default' fallback here, unlike the other fields: an intentionally empty AP
+  // password is a valid, meaningful value (explicit open AP) that must reach the backend as
+  // empty, not get silently overwritten with the default password.
+  const apPassEl = document.getElementById('cfg-ap-pass');
+  const apPass = apPassEl ? apPassEl.value : '1122334455';
   const bitrate = (document.getElementById('cfg-can-bitrate') || {}).value || '500000';
   const canChip = (document.getElementById('cfg-can-chip') || {}).value || 'tja1043';
   const canTxPin = (document.getElementById('cfg-can-tx-pin') || {}).value;
@@ -4861,13 +6708,17 @@ function handleSaveSettings(e) {
   const tjaStbPin = (document.getElementById('cfg-tja-stb-pin') || {}).value;
   const tjaEnPin = (document.getElementById('cfg-tja-en-pin') || {}).value;
   const tjaErrPin = (document.getElementById('cfg-tja-err-pin') || {}).value;
+  const vpwTxPin = (document.getElementById('cfg-vpw-tx-pin') || {}).value;
+  const vpwRxPin = (document.getElementById('cfg-vpw-rx-pin') || {}).value;
 
-  let body = `node_name=${encodeURIComponent(nodeName)}&wifi_mode=${encodeURIComponent(wifiMode)}&wifi_ssid=${encodeURIComponent(staSsid)}&wifi_pass=${encodeURIComponent(staPass)}&ap_ssid=${encodeURIComponent(apSsid)}&can_bitrate=${encodeURIComponent(bitrate)}&can_chip=${encodeURIComponent(canChip)}`;
+  let body = `node_name=${encodeURIComponent(nodeName)}&wifi_mode=${encodeURIComponent(wifiMode)}&wifi_ssid=${encodeURIComponent(staSsid)}&wifi_pass=${encodeURIComponent(staPass)}&ap_ssid=${encodeURIComponent(apSsid)}&ap_pass=${encodeURIComponent(apPass)}&can_bitrate=${encodeURIComponent(bitrate)}&can_chip=${encodeURIComponent(canChip)}`;
   if (canTxPin !== '' && canTxPin !== undefined) body += `&can_tx_pin=${encodeURIComponent(canTxPin)}`;
   if (canRxPin !== '' && canRxPin !== undefined) body += `&can_rx_pin=${encodeURIComponent(canRxPin)}`;
   if (tjaStbPin !== '' && tjaStbPin !== undefined) body += `&tja_stb_pin=${encodeURIComponent(tjaStbPin)}`;
   if (tjaEnPin !== '' && tjaEnPin !== undefined) body += `&tja_en_pin=${encodeURIComponent(tjaEnPin)}`;
   if (tjaErrPin !== '' && tjaErrPin !== undefined) body += `&tja_err_pin=${encodeURIComponent(tjaErrPin)}`;
+  if (vpwTxPin !== '' && vpwTxPin !== undefined) body += `&vpw_tx_pin=${encodeURIComponent(vpwTxPin)}`;
+  if (vpwRxPin !== '' && vpwRxPin !== undefined) body += `&vpw_rx_pin=${encodeURIComponent(vpwRxPin)}`;
 
   closeSettingsModal();
   fetch('/api/config', {
@@ -4885,6 +6736,7 @@ function handleSaveSettings(e) {
 // comes up as a SEPARATE recovery Wi-Fi network and does not serve /api/status).
 function showRebootOverlay(message, opts) {
   opts = opts || {};
+  heartbeatSuspended = true;   // intentional reboot - suppress the connection watchdog's own overlay
   const pollPath = opts.pollPath || '/api/status';
   let ov = document.getElementById('reboot-overlay');
   if (!ov) { ov = document.createElement('div'); ov.id = 'reboot-overlay'; document.body.appendChild(ov); }
@@ -4945,6 +6797,10 @@ function triggerFactoryReset() {
 // POST the file straight to Safe Boot's /update. One file pick, one upload,
 // automatic reboot into the new app - the Safe Boot step is hidden from the user.
 function promptFirmwareUpdate() {
+  if (!deviceOnline) {
+    hdAlert('The device is not connected (it may be powered off or off Wi‑Fi). Reconnect to the ESP32 before starting a firmware update.', false);
+    return;
+  }
   let inp = document.getElementById('hd-fw-file');
   if (!inp) {
     inp = document.createElement('input');
@@ -5010,6 +6866,8 @@ function hdFwOverlay() {
 }
 
 function runFirmwareHandoff(file) {
+  heartbeatSuspended = true;   // the device reboots into Safe Boot and back on purpose - don't let the
+                               // connection watchdog fire its own "disconnected" overlay over this flow
   const ui = hdFwOverlay();
   const origin = location.origin;
 
@@ -5026,9 +6884,12 @@ function runFirmwareHandoff(file) {
   function pollUpdater() {
     ui.stage('Waiting for the updater…');
     ui.sub('Safe Boot is starting (this takes ~10–20 s).');
-    fetch('/api/safeboot/info', { cache: 'no-store' })
-      .then(r => { if (r && r.ok) { uploadToUpdater(); } else { throw 0; } })
+    const ac = new AbortController();
+    const to = setTimeout(() => ac.abort(), 4000);   // never let a dead keep-alive socket hang the poll
+    fetch('/api/safeboot/info?t=' + Date.now(), { cache: 'no-store', signal: ac.signal })
+      .then(r => { clearTimeout(to); if (r && r.ok) { uploadToUpdater(); } else { throw 0; } })
       .catch(() => {
+        clearTimeout(to);
         if (++waitTries >= WAIT_MAX) {
           ui.error('The Safe Boot updater did not answer at ' + origin + ' in time. It may have joined a ' +
             'different IP address on the network. Open the Safe Boot page directly and upload the file there.');
@@ -5080,14 +6941,37 @@ function runFirmwareHandoff(file) {
   function afterUpload() {
     if (flashing) return; flashing = true;
     ui.stage('Flashing & rebooting…');
-    ui.sub('The updater is writing the firmware and restarting into the app. This takes ~15–25 s.');
     ui.bar(100);
+    // Worst case here is ~6s + 50x1.5s = ~81s (Wi-Fi reassociation after reboot can take a few
+    // extra seconds, e.g. an AUTH_EXPIRE retry), but the sub-text used to say a flat "~15-25 s" the
+    // whole time with no visible progress - past 25s with nothing moving, a stuck-but-actually-fine
+    // wait and a genuinely hung one look identical, so the reported fix is to show real elapsed time
+    // and the retry count instead of a static estimate, and to give a clear actionable message
+    // instead of a blind location.reload() if every retry in the whole window failed.
+    const startedAt = Date.now();
     let tries = 0;
-    setTimeout(waitForApp, 6000);
+    // HARD RELOAD is the reliable mechanism here. A background fetch() reuses the browser's keep-alive
+    // connection pool, and after the device reboots those sockets are dead - every poll then hangs (or
+    // aborts and immediately reuses the same dead socket), so the loop spun forever at 100% even though
+    // the app was back, and ONLY a manual refresh worked (a page navigation opens a FRESH connection).
+    // So: once the app has had time to boot, we just location.reload() - the navigation gets a fresh
+    // socket and lands in the new app exactly like the manual refresh did. We still try a couple of
+    // quick polls first so a fast boot reloads a little sooner.
+    const BOOT_MS = 6000;          // don't even look before the updater has rebooted
+    const HARD_RELOAD_MS = 17000;  // by here the app is up (manual refresh proved reachable) -> reload
+    ui.sub('The updater is writing the firmware and restarting into the app…');
+    setTimeout(waitForApp, BOOT_MS);
     function waitForApp() {
-      fetch('/api/status', { cache: 'no-store' })
-        .then(r => { if (r && r.ok) { location.reload(); } else { throw 0; } })
-        .catch(() => { if (++tries >= 50) { location.reload(); } else { setTimeout(waitForApp, 1500); } });
+      const elapsed = Date.now() - startedAt;
+      const elapsedS = Math.round(elapsed / 1000);
+      ui.sub('Restarting into the app… Elapsed: ' + elapsedS + ' s.' + (tries > 0 ? ' (checking…)' : ''));
+      // Past the boot window, stop fiddling with fetch (which hangs on the dead socket) and just reload.
+      if (elapsed >= HARD_RELOAD_MS) { location.reload(); return; }
+      const ac = new AbortController();
+      const to = setTimeout(() => ac.abort(), 2000);
+      fetch('/api/status?t=' + Date.now(), { cache: 'no-store', signal: ac.signal })
+        .then(r => { clearTimeout(to); if (r && r.ok) { location.reload(); } else { throw 0; } })
+        .catch(() => { clearTimeout(to); tries++; setTimeout(waitForApp, 1500); });
     }
   }
 }
@@ -5095,12 +6979,96 @@ function runFirmwareHandoff(file) {
 // ----------------------------------------------------------------------------
 // Poll Status & Init
 // ----------------------------------------------------------------------------
+let lastWsStatusMs = 0;              // when the last status frame arrived over the WebSocket (0 = none on this socket)
+let pollStatusInFlight = false;      // single-flight: never stack a second /api/status behind a slow one
+let pollStatusStartedMs = 0;
 function pollStatus() {
+  if (elmModeActive) return;                                     // ELM327 view has its own 2 s refresh (elmRefresh)
   if (isDiagOperationRunning || isReadingEcuInfo || ecmStreamActive) return;
+  if (document.hidden) return;                                   // background tab: no polling load on the ESP32
+  // Preferred path: ask over the WebSocket that is already open (answered as a {type:'status'} frame,
+  // handled in telemetryWs.onmessage). No new TCP connection per poll, so the single-client web server
+  // is never held up by a spare connection the browser opened for the next HTTP poll. HTTP below is
+  // only the fallback while the socket is down or has stopped answering.
+  if (telemetryWs && telemetryWs.readyState === WebSocket.OPEN) {
+    let sent = false;
+    try { telemetryWs.send('{"cmd":"get_status"}'); sent = true; } catch (e) {}
+    // Answered recently over the socket -> that is the whole poll. Otherwise (first poll on a new
+    // socket, or polling was paused during an operation) the request above re-primes the WS path and
+    // this one poll also goes over HTTP.
+    if (sent && Date.now() - lastWsStatusMs < 2000) return;
+  }
+  if (pollStatusInFlight && Date.now() - pollStatusStartedMs < 4000) return;
+  pollStatusInFlight = true; pollStatusStartedMs = Date.now();
   fetch('/api/status')
     .then(response => response.json())
-    .then(data => applyStatusTelemetry(data))
-    .catch(() => {});
+    .then(data => { noteDeviceContact(); if (data && data.elm_enabled !== undefined && !!data.elm_enabled !== elmModeActive && !elmSwitchBusy) { elmReload(); return; } applyStatusTelemetry(data); })   // every success = proof of life
+    .catch(() => {})
+    .finally(() => { pollStatusInFlight = false; });
+}
+
+// ---- Connection watchdog --------------------------------------------------------------------
+// The whole UI is a static page already in the browser, so without this it keeps letting you open
+// menus - even start a firmware update - long after the ESP32 was powered off, because nothing was
+// checking the link. This pings /api/status on its own cadence; after a few consecutive failures it
+// declares the device offline, drops a blocking overlay, and sets deviceOnline=false (actions guard
+// on it). A single success clears it. It is suspended during intentional reboots/updates (which make
+// the device briefly unreachable on purpose) and skipped while a diag op is mid-exchange (the single-
+// threaded server can't answer /api/status until the op finishes, and that op's own fetch already
+// surfaces a drop), so neither produces a false "disconnected".
+let deviceOnline = true;
+let lastContactMs = Date.now();     // last time the ESP32 answered anything
+let heartbeatSuspended = false;
+const OFFLINE_AFTER_MS = 7000;      // declare offline only after this long with NO successful contact
+function isDeviceOnline() { return deviceOnline; }
+function noteDeviceContact() { lastContactMs = Date.now(); if (!deviceOnline) setDeviceOnline(true); }
+function hdShowOfflineOverlay(show) {
+  let ov = document.getElementById('hd-offline-overlay');
+  if (!show) { if (ov) ov.remove(); return; }
+  if (ov) return;
+  if (!document.getElementById('hd-spin-kf')) {
+    const st = document.createElement('style'); st.id = 'hd-spin-kf';
+    st.textContent = '@keyframes hd-spin{to{transform:rotate(360deg)}}'; document.head.appendChild(st);
+  }
+  ov = document.createElement('div'); ov.id = 'hd-offline-overlay';
+  ov.setAttribute('style', 'position:fixed;inset:0;z-index:100000;display:flex;flex-direction:column;' +
+    'align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px;' +
+    'background:rgba(8,10,14,0.94);color:#e8edf2;font-size:15px;backdrop-filter:blur(2px)');
+  ov.innerHTML =
+    '<div style="width:46px;height:46px;border:4px solid rgba(255,255,255,0.18);' +
+      'border-top-color:#ff6b6b;border-radius:50%;animation:hd-spin 0.9s linear infinite"></div>' +
+    '<div style="font-weight:700;font-size:18px;color:#ff6b6b">Device disconnected</div>' +
+    '<div style="opacity:0.85;max-width:360px;line-height:1.45">The ESP32 is not responding — it may be ' +
+      'powered off, rebooting, or off Wi‑Fi. Controls are disabled until it reconnects.</div>' +
+    '<div id="hd-offline-sub" style="opacity:0.7;font-size:12px">Reconnecting automatically…</div>' +
+    '<button id="hd-offline-reload" class="btn btn-secondary" style="margin-top:6px">Reconnect now</button>';
+  document.body.appendChild(ov);
+  // A page reload opens a FRESH connection (like opening a new tab), which always works once the board
+  // is back - the guaranteed manual path if auto-recovery is slow.
+  const rb = document.getElementById('hd-offline-reload'); if (rb) rb.onclick = () => location.reload();
+}
+function setDeviceOnline(online) {
+  if (online === deviceOnline) { if (!online) hdShowOfflineOverlay(true); return; }
+  deviceOnline = online;
+  hdShowOfflineOverlay(!online);
+}
+// Time-based watchdog: it does NOT declare offline on a few slow probes (the single-threaded server
+// can lag while it's mid bus-exchange), only when the board has answered NOTHING for OFFLINE_AFTER_MS.
+// pollStatus() already hits /api/status every 500 ms and calls noteDeviceContact() on each success, so
+// a healthy board stays well within the window; a real power-off ages it out. One extra fresh probe is
+// fired here as a backstop (Connection: close -> fresh socket) so recovery doesn't depend on a pooled one.
+function heartbeat() {
+  if (heartbeatSuspended) return;                 // intentional reboot/update in progress
+  if (isDiagOperationRunning || isReadingEcuInfo || ecmStreamActive) { lastContactMs = Date.now(); return; }  // op = device present
+  // pollStatus() already hits /api/status and counts as proof of life - only send a dedicated probe
+  // when nothing has answered recently (saves one extra TCP connection every 2 s on the ESP32).
+  if (Date.now() - lastContactMs < (elmModeActive ? 3500 : 1500)) return;   // ELM327 view refreshes every 2 s
+  const ac = new AbortController();
+  const to = setTimeout(() => ac.abort(), 3000);
+  fetch('/api/status?hb=' + Date.now(), { cache: 'no-store', signal: ac.signal })
+    .then(r => { clearTimeout(to); if (r && r.ok) noteDeviceContact(); })
+    .catch(() => { clearTimeout(to); });
+  if (Date.now() - lastContactMs > OFFLINE_AFTER_MS) setDeviceOnline(false);
 }
 
 window.addEventListener('beforeunload', () => {
@@ -5109,16 +7077,29 @@ window.addEventListener('beforeunload', () => {
   }
 });
 
-window.addEventListener('DOMContentLoaded', () => {
-  fetch('/api/uds/module/exit', { method: 'POST' }).catch(() => {});
-  setTopScanModeActive('search');
-
-  applyFwIdentity();
-
-  initTelemetryWebSocket();
-  pollStatus();
-  setInterval(pollStatus, 5000);
+// Start-up: ask the device which mode it is in, then start either the diagnostic UI or the ELM327 view.
+function startUi(elmMode) {
+  if (elmMode) {
+    elmEnterView();
+  } else {
+    fetch('/api/uds/module/exit', { method: 'POST' }).catch(() => {});
+    setTopScanModeActive('search');
+    initTelemetryWebSocket();
+    pollStatus();
+    setInterval(pollStatus, 500);   // VPW PHY TX/RX/CRC Err line (bus-health-line) updates live; pollStatus()
+                                     // already no-ops while a diag op/ECU-info read/CAN stream is in flight,
+                                     // so this faster cadence never collides with an active bus exchange.
+  }
+  setInterval(heartbeat, 2000);   // connection watchdog (declares the device offline after ~6 s of silence)
   canLogFlagRefresh();    // sync the CAN traffic log checkbox per the saved NVS flag (default OFF)
   devTestFlagRefresh();   // sync the developer test checkbox per the saved NVS flag (default OFF)
+  if (!elmMode) elmFlagRefresh();   // sync the ELM327 switch (default OFF)
+}
+window.addEventListener('DOMContentLoaded', () => {
+  applyFwIdentity();
+  fetch('/api/flags', { cache: 'no-store' }).then(r => r.json())
+    .then(f => startUi(!!(f && f.elm_enabled)))
+    .catch(() => startUi(false));
 });
+
 
